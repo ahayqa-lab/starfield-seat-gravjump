@@ -3178,6 +3178,29 @@ namespace
 					Report(std::format("CheckGravJump -> {} (fuel needed {:.1f}, distance {:.2f})", check(ship, &route, &info, 0, false, false), info.fuelNeeded, info.distance));
 				}
 			}
+		} else if (a_config.scenario == "openmap") {
+			// Opens the galaxy star map with the game's own menu message (no mouse, no keys), waits, takes the star map snapshot and closes it again.
+			Report("openmap: asking for the star map");
+			RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow);
+			std::thread([] {
+				for (int i = 1; i <= 12; ++i) {
+					std::this_thread::sleep_for(std::chrono::seconds(1));
+					const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
+					Report(std::format("openmap: after {} s the star map is {}", i, open ? "open" : "not open"));
+					if (open && i >= 8) {
+						break;
+					}
+				}
+				SurveyStarMapModels();
+				Report("openmap: snapshot taken");
+				OnGameThread<bool>([] {
+					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide);
+					return true;
+				});
+				std::this_thread::sleep_for(std::chrono::seconds(4));
+				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
+				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
+			}).detach();
 		} else if (a_config.scenario == "objsurvey") {
 			std::thread([] { SurveyPersistentObjects(); }).detach();
 		} else if (a_config.scenario == "prompt") {
