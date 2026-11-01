@@ -1485,7 +1485,7 @@ namespace
 				return;
 			}
 		}
-		float left = g_headRest - yaw;
+		float left = yaw - g_headRest;  // measured in play: the yaw grows as the head turns to the player's left
 		if (left > 180.0f) {
 			left -= 360.0f;
 		} else if (left < -180.0f) {
