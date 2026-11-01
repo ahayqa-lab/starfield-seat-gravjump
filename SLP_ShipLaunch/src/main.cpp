@@ -1003,10 +1003,10 @@ namespace
 		return static_cast<std::uint32_t>(out[0]);
 	}
 
-	std::map<std::uint32_t, std::uint32_t>& GetPlanetOfSystem()  // star -> its first planet (lowest ID)
+	std::map<std::uint32_t, std::vector<std::uint32_t>>& GetPlanetOfSystem()  // star -> its planets, the likeliest destinations first
 	{
-		static std::map<std::uint32_t, std::uint32_t> table;
-		static bool                                   built = false;
+		static std::map<std::uint32_t, std::vector<std::uint32_t>> table;
+		static bool                                                 built = false;
 		if (!built) {
 			built = true;
 			const auto began = Clock::now();
@@ -1017,12 +1017,18 @@ namespace
 					planets.push_back(entry.first);
 				}
 			}
-			std::sort(planets.begin(), planets.end());
+			std::sort(planets.begin(), planets.end(), [](std::uint32_t a, std::uint32_t b) {
+				const auto internal = [](std::uint32_t id) {
+					const auto it = g_names.find(id);
+					return it == g_names.end() || it->second.empty() || it->second[0] == '_';  // editor records ("_UC06ShipBattle"), not places to go to
+				};
+				return std::make_pair(internal(a), a) < std::make_pair(internal(b), b);
+			});
 			const bool ok = RunGuarded(
 				[](void* a_planets) {
 					for (const auto id : *static_cast<std::vector<std::uint32_t>*>(a_planets)) {
 						if (const auto star = SystemOfPlanet(id)) {
-							table.try_emplace(star, id);
+							table[star].push_back(id);
 						}
 					}
 				},
@@ -1033,18 +1039,15 @@ namespace
 		return table;
 	}
 
-	std::uint32_t PlanetOfSystem(std::uint32_t a_star)
+	// The planets to try for a system, best first (the first with a route is used).
+	std::vector<std::uint32_t> PlanetsOfSystem(std::uint32_t a_star)
 	{
 		const auto& table = GetPlanetOfSystem();
 		const auto  it = table.find(a_star);
 		if (it == table.end()) {
-			return 0;
+			return {};
 		}
-		static std::set<std::uint32_t> logged;
-		if (logged.insert(a_star).second) {
-			REX::INFO("Nearby list: {} is reached through {} ({:08X})", DestinationName(a_star), DestinationName(it->second), it->second);
-		}
-		return it->second;
+		return { it->second.begin(), it->second.begin() + std::min<std::size_t>(it->second.size(), 6) };
 	}
 
 	struct JumpTarget
@@ -1073,17 +1076,18 @@ namespace
 				why("the list is open");  // the list is only a display: the route to the picked system is worked out when the jump starts
 				return std::nullopt;
 			}
-			const auto planet = PlanetOfSystem(system);
-			if (!planet) {
-				why("looking for a planet to go to in the picked system");
-				return std::nullopt;
+			for (const auto planet : PlanetsOfSystem(system)) {
+				const auto& route = GetPlottedRoute(planet);
+				if (!route.legs.empty()) {
+					static std::set<std::uint32_t> logged;
+					if (logged.insert(system).second) {
+						REX::INFO("Nearby list: {} is reached through {} ({:08X})", DestinationName(system), DestinationName(planet), planet);
+					}
+					return JumpTarget{ planet, route.legs, DestinationName(system), false };
+				}
 			}
-			const auto& route = GetPlottedRoute(planet);
-			if (route.legs.empty()) {
-				why(std::format("no jump route to {} (route builder result {})", DestinationName(system), route.result));
-				return std::nullopt;
-			}
-			return JumpTarget{ planet, route.legs, DestinationName(system), false };
+			why(std::format("no jump route to {} (no planet of it can be plotted)", DestinationName(system)));
+			return std::nullopt;
 		}
 		static Clock::time_point s_lastFocus = Clock::now();
 		const auto               now = Clock::now();
@@ -1509,9 +1513,6 @@ namespace
 			index += SeatInput::TakeSelectionDelta();
 			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
 			g_panelSelected = list.empty() ? 0 : list[index].system;
-			if (g_panelSelected) {
-				PlanetOfSystem(g_panelSelected);  // the picked system first
-			}
 			for (const auto& n : list) {
 				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1 });
 			}
