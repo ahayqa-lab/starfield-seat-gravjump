@@ -19,6 +19,37 @@ namespace SeatInput
 	namespace
 	{
 		std::atomic<float> g_progress{ 0.0f };
+		std::atomic_bool   g_listen{ false };
+		std::atomic_int    g_selectionDelta{ 0 };
+
+		LRESULT CALLBACK MouseHook(int a_code, WPARAM a_wParam, LPARAM a_lParam)
+		{
+			if (a_code == HC_ACTION && g_listen.load(std::memory_order_relaxed)) {
+				const auto info = reinterpret_cast<const MSLLHOOKSTRUCT*>(a_lParam);
+				if (a_wParam == WM_MOUSEWHEEL) {
+					g_selectionDelta += static_cast<short>(HIWORD(info->mouseData)) > 0 ? -1 : 1;
+				} else if (a_wParam == WM_XBUTTONDOWN) {
+					g_selectionDelta += HIWORD(info->mouseData) == XBUTTON1 ? -1 : 1;
+				}
+			}
+			return CallNextHookEx(nullptr, a_code, a_wParam, a_lParam);
+		}
+
+		void StartMouseHook()
+		{
+			std::thread([] {
+				const auto hook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, GetModuleHandleW(nullptr), 0);
+				if (!hook) {
+					REX::WARN("Mouse wheel listener could not start (error {})", GetLastError());
+					return;
+				}
+				MSG msg;
+				while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+			}).detach();
+		}
 		std::string        g_keyLabel{ "Y" };  // set once at start, then read only
 		const char* const kIni = R"(Data\SFSE\Plugins\SLP_ShipLaunch.ini)";
 
@@ -99,6 +130,18 @@ namespace SeatInput
 		}
 	}
 
+	void Listen(bool a_on)
+	{
+		if (g_listen.exchange(a_on) != a_on && !a_on) {
+			g_selectionDelta = 0;
+		}
+	}
+
+	int TakeSelectionDelta()
+	{
+		return g_selectionDelta.exchange(0);
+	}
+
 	float HoldProgress()
 	{
 		return g_progress.load();
@@ -112,6 +155,7 @@ namespace SeatInput
 	void Start(void (*a_onHold)())
 	{
 		const auto config = Load();
+		StartMouseHook();
 		if (config.key) {
 			g_keyLabel = std::string(1, static_cast<char>(config.key));
 		} else if (config.pad) {

@@ -917,6 +917,9 @@ namespace HudUi
 		constexpr double kHomeBarX = 394.0;
 		constexpr double kHomeBarY = 324.0;
 		constexpr double kHomePromptX = -38.0;
+		// Where the plotted-course prompt sits when nothing is focused: the left side of the screen, halfway down (the key cap's top-left corner).
+		constexpr double kCoursePromptX = -508.0;
+		constexpr double kCoursePromptY = -18.0;
 
 		bool Member(Value& a_parent, const char* a_name, Value& a_out)
 		{
@@ -1065,8 +1068,8 @@ namespace HudUi
 			button.SetMember("y", Value(by + py + kPromptRow));
 		} else {
 			// Nothing is focused and the game shows nothing: the place its prompts rest at, first row.
-			button.SetMember("x", Value(kHomeBarX + kHomePromptX));
-			button.SetMember("y", Value(kHomeBarY));
+			button.SetMember("x", Value(kCoursePromptX));
+			button.SetMember("y", Value(kCoursePromptY));
 		}
 		return true;
 	}

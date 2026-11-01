@@ -1,4 +1,4 @@
-﻿// Ship Launch panel helper.
+// Ship Launch panel helper.
 // The star map keeps its plotted course only while it is open, so this plugin remembers the course
 // (every leg of it) whenever the player uses the map. The launch panel then asks for travel through the
 // SLP_AutoExecuteRoute global:
@@ -23,10 +23,12 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include "guard.h"
 #include "hudui.h"
+#include "panel.h"
 #include "prompt.h"
 #include "safemem.h"
 #include "seatinput.h"
@@ -98,6 +100,7 @@ namespace
 	using Clock = std::chrono::steady_clock;
 
 	std::atomic_bool      g_starMapOpen = false;
+	std::atomic_bool      g_courseCheckPending = false;  // a jump has arrived: the plotted course is checked against where the ship is
 	std::atomic_bool      g_seatJump = false;  // a jump started with the seat key is under way (it may go to a mission, or stop short of the course's end)
 	std::mutex            g_courseLock;
 	std::vector<RouteLeg> g_rememberedCourse;  // guarded by g_courseLock
@@ -367,9 +370,6 @@ namespace
 		}
 		std::scoped_lock lock{ g_courseLock };
 		g_recentCourses = std::move(courses);
-		if (g_rememberedCourse.empty() && !g_recentCourses.empty()) {
-			g_rememberedCourse = g_recentCourses.front();  // "travel along plotted course" works after a restart too
-		}
 		REX::INFO("Loaded {} recent destination(s)", g_recentCourses.size());
 	}
 
@@ -985,6 +985,69 @@ namespace
 		return entry;
 	}
 
+	// --- Jumping to a neighbouring system from the list ---
+	std::atomic<std::uint32_t> g_selectedSystem{ 0 };  // the star picked in the nearby list while it is open (0: none)
+
+	// The route builder needs a planet to go to, so a system is reached through one of its planets (the first one). Which system a planet belongs to is
+	// a table lookup in the game's galaxy data (the function the route builder itself starts with: 231F9B0(out, id) writes the system's ID to out[0]; 0 for an
+	// ID that is not a planet), so the whole list of planets is matched to systems once, in well under a millisecond per hundred planets, with no route plotting.
+	constexpr std::size_t kSystemOfPlanet = 0x231F9B0;
+
+	std::uint32_t SystemOfPlanet(std::uint32_t a_planet)
+	{
+		static REL::Relocation<void* (*)(std::int32_t*, std::uint32_t, void*, void*)> systemOf{ REL::Offset(kSystemOfPlanet) };
+		std::int32_t out[8]{};
+		systemOf(out, a_planet, nullptr, nullptr);
+		return static_cast<std::uint32_t>(out[0]);
+	}
+
+	std::map<std::uint32_t, std::vector<std::uint32_t>>& GetPlanetOfSystem()  // star -> its planets, the likeliest destinations first
+	{
+		static std::map<std::uint32_t, std::vector<std::uint32_t>> table;
+		static bool                                                 built = false;
+		if (!built) {
+			built = true;
+			const auto began = Clock::now();
+			std::vector<std::uint32_t> planets;
+			for (const auto& entry : g_names) {
+				const auto form = RE::TESForm::LookupByID(entry.first);
+				if (form && form->GetFormType() == RE::FormType::kPNDT) {
+					planets.push_back(entry.first);
+				}
+			}
+			std::sort(planets.begin(), planets.end(), [](std::uint32_t a, std::uint32_t b) {
+				const auto internal = [](std::uint32_t id) {
+					const auto it = g_names.find(id);
+					return it == g_names.end() || it->second.empty() || it->second[0] == '_';  // editor records ("_UC06ShipBattle"), not places to go to
+				};
+				return std::make_pair(internal(a), a) < std::make_pair(internal(b), b);
+			});
+			const bool ok = RunGuarded(
+				[](void* a_planets) {
+					for (const auto id : *static_cast<std::vector<std::uint32_t>*>(a_planets)) {
+						if (const auto star = SystemOfPlanet(id)) {
+							table[star].push_back(id);
+						}
+					}
+				},
+				&planets, "planet to system lookup");
+			REX::INFO("Nearby list: {} planets and moons, {} systems matched to a planet in {} us{}", planets.size(), table.size(),
+				std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count(), ok ? "" : " (FAULT, lookup abandoned)");
+		}
+		return table;
+	}
+
+	// The planets to try for a system, best first (the first with a route is used).
+	std::vector<std::uint32_t> PlanetsOfSystem(std::uint32_t a_star)
+	{
+		const auto& table = GetPlanetOfSystem();
+		const auto  it = table.find(a_star);
+		if (it == table.end()) {
+			return {};
+		}
+		return { it->second.begin(), it->second.begin() + std::min<std::size_t>(it->second.size(), 6) };
+	}
+
 	struct JumpTarget
 	{
 		std::uint32_t         destination{ 0 };  // where the jump is meant to end up (planet / star ID)
@@ -999,13 +1062,31 @@ namespace
 	//  - nothing focused (for a moment, so a switch from one target to another doesn't flash it): the course plotted in the star map.
 	// Nothing to jump to (already there, no route): nothing.
 	// a_why (if given) gets the reason when there is nothing to jump to, for the log.
-	std::optional<JumpTarget> ResolveJumpTarget(const HudUi::PromptBar& a_bar, std::string* a_why = nullptr)
+	std::optional<JumpTarget> ResolveJumpTarget(const HudUi::PromptBar& a_bar, std::string* a_why = nullptr, bool a_startingJump = false)
 	{
 		const auto why = [&](std::string a_text) {
 			if (a_why) {
 				*a_why = std::move(a_text);
 			}
 		};
+		if (const auto system = g_selectedSystem.load()) {  // the list is open (looking left): the picked system
+			if (!a_startingJump) {
+				why("the list is open");  // the list is only a display: the route to the picked system is worked out when the jump starts
+				return std::nullopt;
+			}
+			for (const auto planet : PlanetsOfSystem(system)) {
+				const auto& route = GetPlottedRoute(planet);
+				if (!route.legs.empty()) {
+					static std::set<std::uint32_t> logged;
+					if (logged.insert(system).second) {
+						REX::INFO("Nearby list: {} is reached through {} ({:08X})", DestinationName(system), DestinationName(planet), planet);
+					}
+					return JumpTarget{ planet, route.legs, DestinationName(system), false };
+				}
+			}
+			why(std::format("no jump route to {} (no planet of it can be plotted)", DestinationName(system)));
+			return std::nullopt;
+		}
 		static Clock::time_point s_lastFocus = Clock::now();
 		const auto               now = Clock::now();
 		const bool               mission = a_bar.missionShown;
@@ -1168,8 +1249,11 @@ namespace
 			return;
 		}
 		const auto routeFlag = reinterpret_cast<std::uint8_t*>(REL::Offset(kRouteStartingFlag).address());
-		const auto bar = GetHudBar();
-		const auto target = bar ? ResolveJumpTarget(*bar) : std::nullopt;
+		auto bar = GetHudBar();
+		if (!bar && g_selectedSystem.load()) {
+			bar = HudUi::PromptBar{};  // free look hides part of the HUD: a system picked in the list needs no reading of it
+		}
+		const auto target = bar ? ResolveJumpTarget(*bar, nullptr, true) : std::nullopt;
 		if (!target) {
 			REX::INFO("Seat jump: ignored, nothing to jump to now (HUD prompts: {})", !bar ? "no fresh reading of the HUD" : bar->labels.empty() ? "none" : bar->labels);
 			return;
@@ -1242,6 +1326,244 @@ namespace
 		return cache.plan;
 	}
 
+	// --- Neighbouring star systems (one jump away) ---
+	// The game's own check on a one-leg route to each star tells the distance from the ship's system (0 = the ship's own system) and whether the
+	// ship's range reaches it (result 2 = too far). No star map is involved.
+	struct Neighbour
+	{
+		std::uint32_t system;
+		float         distance;  // parsecs
+		int           result;    // 0 reachable now, 1 not enough fuel, 3 other
+	};
+	std::mutex             g_nearbyLock;
+	std::uint32_t          g_nearbyHome{ 0 };  // the ship's own system
+	std::vector<Neighbour> g_nearby;           // sorted by distance
+
+	void ScanNeighbours(RE::TESObjectREFR* a_ship)
+	{
+		// the stars among the known names (the game keeps them in the galaxy, not in the data handler's form lists)
+		static std::vector<std::uint32_t> s_stars;
+		if (s_stars.empty()) {
+			for (const auto& entry : g_names) {
+				const auto form = RE::TESForm::LookupByID(entry.first);
+				if (form && form->GetFormType() == RE::FormType::kSTDT) {
+					s_stars.push_back(entry.first);
+				}
+			}
+			REX::INFO("Neighbours: {} star systems found among {} names", s_stars.size(), g_names.size());
+			if (s_stars.empty()) {
+				s_stars.push_back(0);  // do not search again
+			}
+		}
+		std::vector<Neighbour> found;
+		std::uint32_t          home = 0;
+		int                    checked = 0;
+		for (const auto id : s_stars) {
+			if (!id) {
+				continue;
+			}
+			JumpCheckInfo info{};
+			const int     result = CheckLegs(a_ship, { RouteLeg{ id, id } }, info);
+			++checked;
+			if (info.distance <= 0.0f) {
+				home = id;
+			} else if (result != 2) {
+				found.push_back({ id, info.distance, result });
+			}
+		}
+		std::sort(found.begin(), found.end(), [](const Neighbour& a, const Neighbour& b) { return a.distance < b.distance; });
+		static std::uint32_t s_lastHome = 0xFFFFFFFF;
+		static std::size_t   s_lastCount = ~std::size_t(0);
+		if (home != s_lastHome || found.size() != s_lastCount) {
+			s_lastHome = home;
+			s_lastCount = found.size();
+			std::string list;
+			for (const auto& n : found) {
+				list += std::format(" {}({:.1f}pc{})", DestinationName(n.system), n.distance, n.result == 0 ? "" : n.result == 1 ? ",fuel" : ",?");
+			}
+			REX::INFO("Neighbours: ship in system {:08X} ({}); {} stars checked; {} one jump away:{}", home, home ? DestinationName(home) : "unknown", checked, found.size(), list);
+		}
+		std::scoped_lock lock{ g_nearbyLock };
+		g_nearby = std::move(found);
+		g_nearbyHome = home;
+	}
+
+	// When a plotted course is no longer wanted: after each arrival, from the ship's system (found like the neighbours: the system at distance 0)
+	//  - the ship is in the course's last system: the course is done;
+	//  - the ship is in some other system that is on the course: it is on its way, the rest of the course stays;
+	//  - anywhere else (a jump from the list, to a mission, to somewhere else on the map): the plan is dead.
+	// A mission jump counts like any other. Game thread, at the helm.
+	void CheckCourseAfterArrival(RE::TESObjectREFR* a_ship)
+	{
+		ScanNeighbours(a_ship);
+		std::uint32_t home = 0;
+		{
+			std::scoped_lock lock{ g_nearbyLock };
+			home = g_nearbyHome;
+		}
+		std::scoped_lock lock{ g_courseLock };
+		if (g_rememberedCourse.empty()) {
+			return;
+		}
+		if (!home) {
+			REX::INFO("Course: arrived, but the ship's system is unknown; the course is kept");
+			return;
+		}
+		const char* verdict = nullptr;
+		if (g_rememberedCourse.back().system == home) {
+			verdict = "the end of the course is reached";
+		} else if (std::none_of(g_rememberedCourse.begin(), g_rememberedCourse.end(), [home](const RouteLeg& leg) { return leg.system == home; })) {
+			verdict = "the ship went somewhere that is not on the course";
+		}
+		REX::INFO("Course: arrived in {} ({:08X}): {}", DestinationName(home), home, verdict ? std::format("course cleared, {}", verdict) : "on the course, kept");
+		if (verdict) {
+			g_rememberedCourse.clear();
+		}
+	}
+
+	// Logs which camera state the player has, whenever it changes (to find out what the free look in the pilot seat is).
+	void LogCameraState()
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera) {
+			return;
+		}
+		int index = -1;
+		for (int i = 0; i < static_cast<int>(RE::CameraState::kTotal); ++i) {
+			if (camera->cameraStates[i] == camera->currentState) {
+				index = i;
+				break;
+			}
+		}
+		static int s_last = -2;
+		static int s_lines = 0;
+		if (index != s_last && s_lines < 120) {
+			s_last = index;
+			++s_lines;
+			REX::INFO("Camera state: {} (index {}, pointer {:p})", index, index, camera->currentState);
+		}
+	}
+
+	// How far the head is turned in the pilot seat (free look), in degrees from the ship's nose (negative: left). The camera never changes state in
+	// free look; its rotation against the ship's is what changes. Measured in play: the camera's X axis points where it looks.
+	bool GetHeadYaw(RE::TESObjectREFR*, float& a_yaw)
+	{
+		// The camera's own rotation (relative to its parent node, the cockpit) is what the free look changes: it follows the head one for one and does not
+		// depend on the ship. The angle against the ship's root node was tried first, but that node is not rigidly tied to the cockpit camera: the angle
+		// drifted whenever the ship turned, and the list popped up by itself.
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera || !camera->cameraRoot) {
+			return false;
+		}
+		const auto look = camera->cameraRoot->local.rotate * RE::NiPoint3{ 1, 0, 0 };
+		a_yaw = std::atan2(look.x, look.y) * 57.29578f;
+		static float s_last = 1000.0f;
+		static int   s_lines = 0;
+		if (std::fabs(a_yaw - s_last) > 10.0f && s_lines < 60) {  // a bounded trace for checking the numbers
+			++s_lines;
+			s_last = a_yaw;
+			REX::INFO("Head yaw {:.0f} degrees (the camera's rotation in the cockpit)", a_yaw);
+		}
+		return true;
+	}
+
+	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
+	bool              g_panelOpen = false;  // game thread only
+	bool              g_headRestSet = false;
+	float             g_headRest = 0.0f;    // the yaw of the normal view, taken when the player sits down
+	Clock::time_point g_headLastAtHelm{};
+	std::uint32_t     g_panelSelected = 0;
+	constexpr float   kLightYearsPerParsec = 3.2616f;
+	constexpr float   kOpenDegrees = 25.0f;   // the head is turned this far left: the list opens
+	constexpr float   kCloseDegrees = 15.0f;  // ... and closes again below this
+
+	// Game thread, at the helm: opens the list when the head is turned left, moves its selection with the wheel, publishes what to draw.
+	void UpdatePanel(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
+	{
+		const auto now = Clock::now();
+		if (now - g_headLastAtHelm > std::chrono::seconds(2)) {
+			g_headRestSet = false;  // just sat down: the first reading is the normal view
+		}
+		g_headLastAtHelm = now;
+		float yaw = 0.0f;
+		if (!GetHeadYaw(a_ship, yaw)) {
+			return;
+		}
+		static float             s_settleYaw = 1000.0f;
+		static Clock::time_point s_settleSince{};
+		if (!g_headRestSet) {
+			if (std::fabs(yaw - s_settleYaw) > 3.0f) {  // still moving (arrival, sitting down): wait until it holds still
+				s_settleYaw = yaw;
+				s_settleSince = now;
+			}
+			if (now - s_settleSince > std::chrono::milliseconds(1500)) {
+				g_headRestSet = true;
+				g_headRest = yaw;
+				REX::INFO("Head: normal view at {:.0f} degrees", yaw);
+			} else {
+				g_selectedSystem = 0;
+				std::scoped_lock lock{ a_lock };
+				g_panelState = {};
+				return;
+			}
+		}
+		float left = yaw - g_headRest;  // measured in play: the yaw grows as the head turns to the player's left
+		if (left > 180.0f) {
+			left -= 360.0f;
+		} else if (left < -180.0f) {
+			left += 360.0f;
+		}
+		if (!g_panelOpen && left > kOpenDegrees) {
+			g_panelOpen = true;
+		} else if (g_panelOpen && left < kCloseDegrees) {
+			g_panelOpen = false;
+		}
+		SeatInput::Listen(g_panelOpen);
+		Panel::State state;
+		if (g_panelOpen) {
+			std::vector<Neighbour> list;
+			{
+				std::scoped_lock lock{ g_nearbyLock };
+				for (const auto& n : g_nearby) {
+					if (n.distance * kLightYearsPerParsec >= 0.2f) {  // the companion star of the ship's own system is not a place to jump to
+						list.push_back(n);
+					}
+				}
+			}
+			int index = 0;
+			for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+				if (list[i].system == g_panelSelected) {
+					index = i;
+				}
+			}
+			index += SeatInput::TakeSelectionDelta();
+			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
+			g_panelSelected = list.empty() ? 0 : list[index].system;
+			for (const auto& n : list) {
+				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1 });
+			}
+			state.open = !list.empty();
+			state.selected = index;
+			state.note = list.empty() ? "" : list[index].result == 0 ? "HOLD " + SeatInput::KeyLabel() + " TO JUMP" : "NOT ENOUGH FUEL";
+			state.key = SeatInput::KeyLabel();
+		}
+		g_selectedSystem = state.open ? g_panelSelected : 0;
+		std::scoped_lock lock{ a_lock };
+		g_panelState = std::move(state);
+	}
+
+	// Not at the helm (or a jump runs): the list is closed.
+	void ClosePanel(std::mutex& a_lock)
+	{
+		if (g_panelOpen || g_selectedSystem.load()) {
+			g_panelOpen = false;
+			g_selectedSystem = 0;
+			SeatInput::Listen(false);
+			std::scoped_lock lock{ a_lock };
+			g_panelState = {};
+		}
+	}
+
 	// --- The on-screen "HOLD [Y] GRAV JUMP" prompt ---
 	std::atomic_int  g_promptDebug{ 0 };  // harness only: 1 = always show, 2 = show as the mission jump
 	std::atomic_bool g_promptPending{ false };
@@ -1286,6 +1608,7 @@ namespace
 	{
 		Prompt::State wanted;
 		std::string   why;  // why nothing is shown, for the log
+		bool          panelHandled = false;
 		if (!g_promptDebug.load()) {
 			const char* helmWhy = "";
 			if (!IsGameplayReady()) {
@@ -1295,12 +1618,27 @@ namespace
 			} else if (Clock::now().time_since_epoch().count() < g_jumpBusyUntil.load()) {
 				why = "a grav jump is in progress";  // the game's jump state values drop back to idle during the tunnel; its stage events are the reliable signal
 			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
+				LogCameraState();
+				if (g_courseCheckPending.exchange(false)) {
+					CheckCourseAfterArrival(ship);
+				}
+				UpdatePanel(ship, g_hudShare);
+				panelHandled = true;
+				static Clock::time_point s_scanned{};
+				if (Clock::now() - s_scanned > std::chrono::seconds(2)) {
+					s_scanned = Clock::now();
+					ScanNeighbours(ship);
+				}
 				g_readHudUntil = (Clock::now() + std::chrono::milliseconds(600)).time_since_epoch().count();
-				if (const auto bar = GetHudBar()) {
+				auto barReading = GetHudBar();
+				if (!barReading && g_selectedSystem.load()) {
+					barReading = HudUi::PromptBar{};
+				}
+				if (const auto bar = barReading) {
 					NoteFocus(*bar);
 					if (const auto target = ResolveJumpTarget(*bar, &why)) {
 						const auto plan = CachedJumpPlan(ship, *target);
-						wanted.show = true;
+						wanted.show = !g_panelOpen;  // the list has its own hold-to-jump line while it is open
 						wanted.mission = target->mission;
 						wanted.problem = plan.problem;
 						wanted.target = plan.label;
@@ -1313,6 +1651,9 @@ namespace
 			} else {
 				why = helmWhy;
 			}
+		}
+		if (!panelHandled) {
+			ClosePanel(g_hudShare);
 		}
 		NotePromptState(wanted, why);
 		std::scoped_lock lock{ g_hudShare };
@@ -1355,6 +1696,7 @@ namespace
 	void PromptUiFrame()
 	{
 		if (g_hudResetRequested.exchange(false)) {
+			Panel::Forget();
 			Prompt::Forget();  // the HUD it lived in is closing or new: nothing is touched in it, the leftover is swept later
 			HudUi::Detach();
 		}
@@ -1364,6 +1706,7 @@ namespace
 		static Clock::time_point s_last{};
 		const auto               now = Clock::now();
 		if (now - s_last < std::chrono::milliseconds(40)) {  // 25 readings a second are plenty
+			Panel::Frame();  // ... but the list's opening animation is drawn on every frame
 			return;
 		}
 		s_last = now;
@@ -1393,6 +1736,13 @@ namespace
 		state.barX = bar.x;
 		state.barY = bar.y;
 		Prompt::Update(state);
+		Panel::State panel;
+		{
+			std::scoped_lock lock{ g_hudShare };
+			panel = g_panelState;
+		}
+		panel.hold = state.hold;
+		Panel::Update(panel);
 	}
 
 	void StartPromptTicker()
@@ -1465,6 +1815,9 @@ namespace
 				g_jumpBusyUntil = (Clock::now() + busy).time_since_epoch().count();
 				if (a_event.state == kGravJumpArrived && a_event.ship.get() == g_gravDrivePowerRestore.ship) {
 					RestoreGravDrivePower();
+				}
+				if (a_event.state == kGravJumpArrived) {
+					g_courseCheckPending = true;  // checked on the game thread once the ship is back at the helm
 				}
 				if (a_event.state == kGravJumpArrived && !g_seatJump.exchange(false)) {
 					AddRecentCourse(GetRememberedCourse(), "arrived");  // the panel's recent destinations: only for a jump along the remembered course
