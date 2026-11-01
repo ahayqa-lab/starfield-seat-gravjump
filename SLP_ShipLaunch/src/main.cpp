@@ -1798,7 +1798,11 @@ namespace
 				std::this_thread::sleep_for(std::chrono::milliseconds(60));
 				const bool down = IsKeyDown(0x14);  // VK_CAPITAL
 				if (down && !was) {
+					static int s_snapshot = 0;
+					REX::INFO("=== Snapshot #{} (Caps Lock) ===", ++s_snapshot);
 					SurveyStarMapModels();
+					SurveyLandingMarkers();  // the "Landing Area" the game creates when a landing target is set
+					REX::INFO("=== Snapshot #{} done ===", s_snapshot);
 				}
 				was = down;
 			}
