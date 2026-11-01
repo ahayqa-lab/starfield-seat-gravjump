@@ -1608,34 +1608,72 @@ namespace
 	}
 
 	// UI thread: where the anchor is on the screen now (HUD stage coordinates, 1920 x 1080).
+	// The game's own NiCamera::WorldToScreen gave "behind the camera" for every point here (the camera object found under the camera root does not carry
+	// the live projection), so the projection is done here from the head camera's own position and direction (the same node the head angle is read from;
+	// X forward, Y left, Z up) and the field of view: the camera's frustum when it looks sane, else the ini's Fov.
 	bool AnchorOnScreen(const RE::NiPoint3& a_local, double& a_x, double& a_y)
 	{
 		const auto player = RE::PlayerCharacter::GetSingleton();
 		const auto ship = player ? player->GetSpaceship(true) : nullptr;
-		const auto camera = GetSceneCamera();
-		if (!ship || !camera) {
+		const auto playerCamera = RE::PlayerCamera::GetSingleton();
+		if (!ship || !playerCamera || !playerCamera->cameraRoot) {
 			return false;
 		}
 		const auto root = GetShipRoot(ship);
 		if (!root) {
 			return false;
 		}
-		const auto p = root->world.rotate * a_local;
-		const RE::NiPoint3 world{ root->world.translate.x + p.x, root->world.translate.y + p.y, root->world.translate.z + p.z };
-		const auto screen = camera->WorldToScreenNormalized(world);
-		if (screen.z <= 0.0f || screen.x < -0.6f || screen.x > 1.6f || screen.y < -0.6f || screen.y > 1.6f) {
-			static int s_lines = 0;
-			static Clock::time_point s_at{};
-			if (s_lines < 12 && Clock::now() - s_at > std::chrono::seconds(2)) {  // a short trace: why the beam is not drawn
-				++s_lines;
-				s_at = Clock::now();
-				REX::INFO("Projector anchor is off screen: x {:.2f} y {:.2f} depth {:.5f}", screen.x, screen.y, screen.z);
+		static const float s_iniFov = [] {
+			float       fov = 90.0f;
+			std::ifstream in(R"(Data\SFSE\Plugins\SLP_ShipLaunch.ini)");
+			bool          inSection = false;
+			for (std::string line; std::getline(in, line);) {
+				line = line.substr(0, line.find(';'));
+				if (!line.empty() && line[0] == '[') {
+					inSection = line.starts_with("[Projector]");
+				} else if (inSection && line.starts_with("Fov=")) {
+					try {
+						fov = std::stof(line.substr(4));
+					} catch (const std::exception&) {}
+				}
 			}
-			return false;
+			return fov;
+		}();
+		float tanHalf = std::tan(s_iniFov * 0.5f * 0.0174533f);  // horizontal
+		if (const auto camera = GetSceneCamera()) {
+			const auto& f = camera->viewFrustum;
+			static bool s_said = false;
+			if (!s_said) {
+				s_said = true;
+				REX::INFO("Scene camera frustum: left {:.4f} right {:.4f} top {:.4f} bottom {:.4f} near {:.4f} far {:.1f}; ini Fov {}", f.left, f.right, f.top, f.bottom, f.near, f.far, s_iniFov);
+			}
 		}
-		a_x = screen.x * 1920.0;
-		a_y = screen.y * 1080.0;
-		return true;
+		const auto& cam = playerCamera->cameraRoot->world;
+		const auto  p = root->world.rotate * a_local;
+		const RE::NiPoint3 d{ root->world.translate.x + p.x - cam.translate.x, root->world.translate.y + p.y - cam.translate.y, root->world.translate.z + p.z - cam.translate.z };
+		const auto         forward = cam.rotate * RE::NiPoint3{ 1, 0, 0 };
+		const auto         left = cam.rotate * RE::NiPoint3{ 0, 1, 0 };
+		const auto         up = cam.rotate * RE::NiPoint3{ 0, 0, 1 };
+		const float        f = d.x * forward.x + d.y * forward.y + d.z * forward.z;
+		const float        l = d.x * left.x + d.y * left.y + d.z * left.z;
+		const float        u = d.x * up.x + d.y * up.y + d.z * up.z;
+		if (f > 0.01f) {
+			const float ndcX = -(l / f) / tanHalf;                       // right is positive
+			const float ndcY = (u / f) / (tanHalf * (1080.0f / 1920.0f));  // up is positive
+			if (ndcX > -1.6f && ndcX < 1.6f && ndcY > -1.6f && ndcY < 1.6f) {
+				a_x = (ndcX * 0.5 + 0.5) * 1920.0;
+				a_y = (0.5 - ndcY * 0.5) * 1080.0;
+				return true;
+			}
+		}
+		static int               s_lines = 0;
+		static Clock::time_point s_at{};
+		if (s_lines < 12 && Clock::now() - s_at > std::chrono::seconds(2)) {  // a short trace: why the beam is not drawn
+			++s_lines;
+			s_at = Clock::now();
+			REX::INFO("Projector anchor is off screen: forward {:.3f} left {:.3f} up {:.3f} (camera space, units)", f, l, u);
+		}
+		return false;
 	}
 
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
