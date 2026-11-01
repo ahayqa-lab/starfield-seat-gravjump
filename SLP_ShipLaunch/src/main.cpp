@@ -1250,6 +1250,7 @@ namespace
 	std::atomic_bool          g_promptBroken{ false };
 	std::atomic_bool          g_hudResetRequested{ false };  // a HUD change: the UI thread drops what it knows about the old HUD (touching nothing in it)
 	std::atomic<std::int64_t> g_readHudUntil{ 0 };           // steady-clock ticks: the UI thread reads the HUD only while the player is at the helm
+	std::atomic<std::int64_t> g_jumpBusyUntil{ 0 };          // steady-clock ticks: no prompt while a grav jump runs (set by the jump stage events)
 
 	// Logs what the HUD has focused whenever that changes (a bounded number of lines), so a test can be read back from the log.
 	void NoteFocus(const HudUi::PromptBar& a_bar)
@@ -1291,6 +1292,8 @@ namespace
 				why = "the game is not ready (loading, or the controls are locked)";
 			} else if (IsBlockingMenuOpen()) {
 				why = "a menu is open";
+			} else if (Clock::now().time_since_epoch().count() < g_jumpBusyUntil.load()) {
+				why = "a grav jump is in progress";  // the game's jump state values drop back to idle during the tunnel; its stage events are the reliable signal
 			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
 				g_readHudUntil = (Clock::now() + std::chrono::milliseconds(600)).time_since_epoch().count();
 				if (const auto bar = GetHudBar()) {
@@ -1456,6 +1459,10 @@ namespace
 			if (player && a_event.ship.get() == player->GetSpaceship(true)) {
 				const auto destination = a_event.destination.get();
 				REX::INFO("Grav jump event: state {} destination {}", a_event.state, destination ? destination->GetFormEditorID() : "none");
+				// a stage before the arrival: busy (60 s at most, in case the arrival is never reported); the arrival: a short pause, which also covers
+				// the gap between two chained jumps
+				const auto busy = a_event.state == kGravJumpArrived ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(60000);
+				g_jumpBusyUntil = (Clock::now() + busy).time_since_epoch().count();
 				if (a_event.state == kGravJumpArrived && a_event.ship.get() == g_gravDrivePowerRestore.ship) {
 					RestoreGravDrivePower();
 				}
