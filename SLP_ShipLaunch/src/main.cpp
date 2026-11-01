@@ -1766,8 +1766,9 @@ namespace
 				}
 			}
 			REX::INFO("Star map survey: {} x {}", count, kinds[k].name);
-			int shown = 0;
-			for (std::size_t i = 0; i < n && shown < 4; ++i) {
+			int       shown = 0;
+			const int limit = (k <= 2 || k == 5) ? 14 : 3;  // all the marker definitions / positions of the planet; a few of the rest
+			for (std::size_t i = 0; i < n && shown < limit; ++i) {
 				if (which[i] == values[k]) {
 					DumpAround(hits[i], 0, 0x120, kinds[k].name);
 					++shown;
