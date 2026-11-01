@@ -1655,10 +1655,22 @@ namespace
 			if (!s_surveyed) {
 				s_surveyed = true;
 				RunGuarded([](void*) { SurveyQuestTargets(); }, nullptr, "quest survey");
-				std::thread([] { SurveyLandingMarkers(); }).detach();  // a whole-memory scan: not on the game thread
 			}
 		} else if (g_panelOpen && left < kCloseDegrees) {
 			g_panelOpen = false;
+		}
+		// Looking to the right is for the planet in orbit (landing): for now only a read-only survey of its landing sites runs, the first time.
+		static bool s_rightOpen = false;
+		if (!s_rightOpen && left < -kOpenDegrees) {
+			s_rightOpen = true;
+			static bool s_landingSurveyed = false;
+			if (!s_landingSurveyed) {
+				s_landingSurveyed = true;
+				REX::INFO("Head turned to the right: landing survey starts");
+				std::thread([] { SurveyLandingMarkers(); }).detach();  // a whole-memory scan: not on the game thread
+			}
+		} else if (s_rightOpen && left > -kCloseDegrees) {
+			s_rightOpen = false;
 		}
 		SeatInput::Listen(g_panelOpen);
 		Panel::State state;
