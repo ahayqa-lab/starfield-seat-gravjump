@@ -1975,42 +1975,83 @@ namespace
 		return out;
 	}
 
+	// One marker element (NestedUIValue<StarMap::BodyPOIDef>) at a_element; false when it is not a real, filled element.
+	bool ParseMarkerElement(std::uintptr_t a_element, PlanetMarker& a_out)
+	{
+		std::uint64_t vtable = 0, self = 0, name = 0, suffix = 0, quest = 0;
+		if (!SafeRead(a_element, vtable) || vtable != REL::Offset(0).address() + 0x4C93788 || !SafeRead(a_element + 0x48, self) || self != a_element ||
+			!SafeRead(a_element + 0x58, name) || !name) {
+			return false;
+		}
+		a_out.name = ReadEntryText(static_cast<std::uintptr_t>(name));
+		if (a_out.name.empty()) {
+			return false;
+		}
+		if (SafeRead(a_element + 0x78, suffix)) {
+			a_out.suffix = ReadEntryText(static_cast<std::uintptr_t>(suffix));
+		}
+		if (SafeRead(a_element + 0x98, quest)) {
+			a_out.quest = ReadEntryText(static_cast<std::uintptr_t>(quest));
+		}
+		std::uint64_t latBits = 0, lonBits = 0;
+		SafeRead(a_element + 0xB8, latBits);
+		SafeRead(a_element + 0xD8, lonBits);
+		std::memcpy(&a_out.lat, &latBits, 8);
+		std::memcpy(&a_out.lon, &lonBits, 8);
+		SafeRead(a_element + 0xF8, a_out.type);
+		SafeRead(a_element + 0x118, a_out.formId);
+		return true;
+	}
+
+	void AddMarker(std::vector<PlanetMarker>& a_list, PlanetMarker&& a_marker)
+	{
+		const bool known = std::any_of(a_list.begin(), a_list.end(), [&](const PlanetMarker& o) { return o.name == a_marker.name && std::fabs(o.lat - a_marker.lat) < 1e-6; });
+		if (!known) {
+			a_list.push_back(std::move(a_marker));
+		}
+	}
+
+	// The slow way: one pass over the process's memory for the element vtable (up to 8 s while the map is open).
 	std::vector<PlanetMarker> ReadMarkersFromOpenMap()
 	{
 		std::vector<PlanetMarker> out;
-		const auto                base = REL::Offset(0).address();
 		static std::uint64_t      vtable = 0;
-		vtable = base + 0x4C93788;  // NestedUIValue<StarMap::BodyPOIDef>
-		static std::uintptr_t     hits[256];
-		static std::uint64_t      which[256];
-		const auto                n = FindAnyQwordInProcess(&vtable, 1, hits, which, 256);
+		vtable = REL::Offset(0).address() + 0x4C93788;
+		static std::uintptr_t hits[256];
+		static std::uint64_t  which[256];
+		const auto            n = FindAnyQwordInProcess(&vtable, 1, hits, which, 256);
 		for (std::size_t i = 0; i < n; ++i) {
-			const auto    e = hits[i];
-			std::uint64_t self = 0, name = 0, suffix = 0, quest = 0;
-			if (!SafeRead(e + 0x48, self) || self != e || !SafeRead(e + 0x58, name) || !name) {
-				continue;  // not a real element (a stray copy of the vtable pointer)
-			}
 			PlanetMarker m;
-			m.name = ReadEntryText(static_cast<std::uintptr_t>(name));
-			if (m.name.empty()) {
-				continue;
+			if (ParseMarkerElement(hits[i], m)) {
+				AddMarker(out, std::move(m));
 			}
-			if (SafeRead(e + 0x78, suffix)) {
-				m.suffix = ReadEntryText(static_cast<std::uintptr_t>(suffix));
+		}
+		return out;
+	}
+
+	// The fast way: the pointer path from the star map object to the element array (found by the "findpath" scenario): menu +0x60 -> +0x40 -> +0x88, whose +0x8 and
+	// +0x1A8 point to elements; the elements lie in one array, 0x2E0 bytes apart.
+	std::atomic<std::uintptr_t> g_fetchMenu{ 0 };  // the star map object while it is open for reading (set by the UI thread)
+
+	std::vector<PlanetMarker> ReadMarkersFast()
+	{
+		std::vector<PlanetMarker> out;
+		std::uintptr_t            p = g_fetchMenu.load();
+		for (const std::size_t offset : { std::size_t(0x60), std::size_t(0x40), std::size_t(0x88) }) {
+			std::uint64_t next = 0;
+			if (!p || !SafeRead(p + offset, next)) {
+				return out;
 			}
-			if (SafeRead(e + 0x98, quest)) {
-				m.quest = ReadEntryText(static_cast<std::uintptr_t>(quest));
-			}
-			std::uint64_t latBits = 0, lonBits = 0;
-			SafeRead(e + 0xB8, latBits);
-			SafeRead(e + 0xD8, lonBits);
-			std::memcpy(&m.lat, &latBits, 8);
-			std::memcpy(&m.lon, &lonBits, 8);
-			SafeRead(e + 0xF8, m.type);
-			SafeRead(e + 0x118, m.formId);
-			const bool known = std::any_of(out.begin(), out.end(), [&](const PlanetMarker& o) { return o.name == m.name && std::fabs(o.lat - m.lat) < 1e-6; });
-			if (!known) {
-				out.push_back(std::move(m));
+			p = static_cast<std::uintptr_t>(next);
+		}
+		std::uint64_t first = 0;
+		if (!p || !SafeRead(p + 0x8, first) || !first) {
+			return out;
+		}
+		for (int k = -16; k <= 16; ++k) {
+			PlanetMarker m;
+			if (ParseMarkerElement(static_cast<std::uintptr_t>(first) + static_cast<std::ptrdiff_t>(k) * 0x2E0, m)) {
+				AddMarker(out, std::move(m));
 			}
 		}
 		return out;
@@ -2029,10 +2070,15 @@ namespace
 			std::vector<PlanetMarker> best;
 			int                       stable = 0;
 			const auto                began = Clock::now();
-			for (int i = 0; i < 24; ++i) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(250));
-				auto read = ReadMarkersFromOpenMap();
-				REX::INFO("Landing sites: poll {} after {} ms: {} marker(s)", i + 1, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count(), read.size());
+			for (int i = 0; i < 120; ++i) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				auto read = ReadMarkersFast();
+				if (read.empty() && i >= 40 && i % 20 == 0) {
+					read = ReadMarkersFromOpenMap();  // the fast path found nothing for 4 s: one slow scan
+				}
+				if (i % 5 == 0 || !read.empty()) {
+					REX::INFO("Landing sites: poll {} after {} ms: {} marker(s)", i + 1, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count(), read.size());
+				}
 				if (!read.empty() && read.size() == best.size()) {
 					++stable;
 				} else {
@@ -2404,7 +2450,9 @@ namespace
 			HudUi::Detach();
 		}
 		if (g_fetchMapOpen.load()) {  // the star map is open only to be read: never visible
-			if (const auto menu = GetStarMap()) {
+			const auto menu = GetStarMap();
+			g_fetchMenu = reinterpret_cast<std::uintptr_t>(menu);
+			if (menu) {
 				SetInterfaceVisible(menu, false);
 			}
 		}
