@@ -1776,6 +1776,42 @@ namespace
 				}
 			}
 		}
+		// The UI copies of the marker definitions share their name strings with the SOURCE records (plain 0x80-byte records in a data object, copied by the
+		// function at RVA 167E900). Searching for the name pointers finds those records: they are dumped (the record starts 8 bytes before the pointer).
+		{
+			std::uint64_t names[16]{};
+			std::uintptr_t owners[16]{};
+			int           m = 0;
+			for (std::size_t i = 0; i < n && m < 16; ++i) {
+				if (which[i] != values[0]) {
+					continue;  // BodyPOIDef only
+				}
+				std::uint64_t entry = 0;
+				if (SafeRead(hits[i] + 0x58, entry) && entry > 0x10000) {
+					names[m] = entry;
+					owners[m] = hits[i];
+					++m;
+				}
+			}
+			static std::uintptr_t refs[96];
+			static std::uint64_t  refValue[96];
+			const auto            r = m ? FindAnyQwordInProcess(names, m, refs, refValue, 96) : 0;
+			REX::INFO("Star map survey: {} reference(s) to the {} name string(s) of the marker definitions", r, m);
+			int shown = 0;
+			for (std::size_t i = 0; i < r && shown < 14; ++i) {
+				bool insideUi = false;
+				for (int k = 0; k < m; ++k) {
+					if (refs[i] >= owners[k] && refs[i] < owners[k] + 0x120) {
+						insideUi = true;
+					}
+				}
+				if (insideUi) {
+					continue;
+				}
+				++shown;
+				DumpAround(refs[i] - 8, 0, 0x88, "a reference to a marker name outside the UI copy (a source record starts here)");
+			}
+		}
 		REX::INFO("Star map survey ends");
 	}
 
