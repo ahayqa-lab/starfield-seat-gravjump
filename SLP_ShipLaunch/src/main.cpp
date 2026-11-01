@@ -991,7 +991,7 @@ namespace
 
 	// The route builder needs a planet to go to, so a system is reached through one of its planets: the first one found. The planets are tried a few
 	// per call (every one the builder reaches also tells which system it belongs to), so no single call costs much.
-	std::uint32_t PlanetOfSystem(std::uint32_t a_star)
+	std::uint32_t PlanetOfSystem(std::uint32_t a_star, bool a_unlimited = false)
 	{
 		static std::map<std::uint32_t, std::uint32_t> found;
 		static std::vector<std::uint32_t>             planets;
@@ -1012,7 +1012,7 @@ namespace
 			REX::INFO("Nearby list: {} planets and moons known", planets.size());
 		}
 		const auto began = Clock::now();
-		while (cursor < planets.size() && Clock::now() - began < std::chrono::microseconds(1500)) {  // a time budget: one route plot can take 20 ms
+		while (cursor < planets.size() && (a_unlimited || Clock::now() - began < std::chrono::microseconds(1500))) {  // a time budget (one route plot can take 20 ms), except when the jump is being started
 			int        result = -1;
 			const auto legs = PlotRouteTo(planets[cursor], result);
 			if (!legs.empty()) {
@@ -1044,7 +1044,7 @@ namespace
 	//  - nothing focused (for a moment, so a switch from one target to another doesn't flash it): the course plotted in the star map.
 	// Nothing to jump to (already there, no route): nothing.
 	// a_why (if given) gets the reason when there is nothing to jump to, for the log.
-	std::optional<JumpTarget> ResolveJumpTarget(const HudUi::PromptBar& a_bar, std::string* a_why = nullptr)
+	std::optional<JumpTarget> ResolveJumpTarget(const HudUi::PromptBar& a_bar, std::string* a_why = nullptr, bool a_startingJump = false)
 	{
 		const auto why = [&](std::string a_text) {
 			if (a_why) {
@@ -1052,7 +1052,11 @@ namespace
 			}
 		};
 		if (const auto system = g_selectedSystem.load()) {  // the list is open (looking left): the picked system
-			const auto planet = PlanetOfSystem(system);
+			if (!a_startingJump) {
+				why("the list is open");  // the list is only a display: the route to the picked system is worked out when the jump starts
+				return std::nullopt;
+			}
+			const auto planet = PlanetOfSystem(system, true);
 			if (!planet) {
 				why("looking for a planet to go to in the picked system");
 				return std::nullopt;
@@ -1230,7 +1234,7 @@ namespace
 		if (!bar && g_selectedSystem.load()) {
 			bar = HudUi::PromptBar{};  // free look hides part of the HUD: a system picked in the list needs no reading of it
 		}
-		const auto target = bar ? ResolveJumpTarget(*bar) : std::nullopt;
+		const auto target = bar ? ResolveJumpTarget(*bar, nullptr, true) : std::nullopt;
 		if (!target) {
 			REX::INFO("Seat jump: ignored, nothing to jump to now (HUD prompts: {})", !bar ? "no fresh reading of the HUD" : bar->labels.empty() ? "none" : bar->labels);
 			return;
