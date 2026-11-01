@@ -1535,11 +1535,22 @@ namespace
 		return *data ? (*data)->data3D.get() : nullptr;
 	}
 
+	// The frame the anchor is stored in: the camera's parent node (the cockpit / seat the free look is applied on top of). The ship's own root node is
+	// not rigidly tied to the cockpit camera (the anchor drifted with the ship's heading when it was stored there). The ship's root is the fallback.
+	RE::NiAVObject* GetAnchorFrame(RE::TESObjectREFR* a_ship)
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (camera && camera->cameraRoot && camera->cameraRoot->parent) {
+			return camera->cameraRoot->parent;
+		}
+		return GetShipRoot(a_ship);
+	}
+
 	void ComputeAnchor(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
 	{
 		static const auto config = LoadProjectorConfig();
 		const auto        camera = RE::PlayerCamera::GetSingleton();
-		const auto        shipRoot = GetShipRoot(a_ship);
+		const auto        shipRoot = GetAnchorFrame(a_ship);
 		if (!camera || !camera->cameraRoot || !shipRoot) {
 			return;
 		}
@@ -1557,6 +1568,8 @@ namespace
 		};
 		const auto local = shipRoot->world.rotate.Transpose() * (world - shipRoot->world.translate);
 		const auto head = shipRoot->world.rotate.Transpose() * (cam.translate - shipRoot->world.translate);
+		const char* frameName = shipRoot->name.c_str();
+		REX::INFO("Projector anchor frame: {} ({})", frameName && *frameName ? frameName : "(unnamed)", camera->cameraRoot->parent ? "the camera's parent" : "the ship's root");
 		REX::INFO("Projector anchor set: head at ({:.3f} {:.3f} {:.3f}) in the ship's frame, anchor at ({:.3f} {:.3f} {:.3f}) ({} units from the head, {} deg down, {} deg to the right)",
 			head.x, head.y, head.z, local.x, local.y, local.z, config.distance, config.down, config.side);
 		std::scoped_lock lock{ a_lock };
@@ -1619,7 +1632,7 @@ namespace
 		if (!ship || !playerCamera || !playerCamera->cameraRoot) {
 			return false;
 		}
-		const auto root = GetShipRoot(ship);
+		const auto root = GetAnchorFrame(ship);
 		if (!root) {
 			return false;
 		}
