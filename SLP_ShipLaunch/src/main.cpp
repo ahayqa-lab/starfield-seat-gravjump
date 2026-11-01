@@ -1327,6 +1327,42 @@ namespace
 		}
 	}
 
+	// Logs the camera's three axes in the ship's frame whenever they change (the free look in the pilot seat is not a camera state, so how far the
+	// head is turned has to come from the camera's rotation against the ship's).
+	void LogCameraAgainstShip(RE::TESObjectREFR* a_ship)
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		RE::NiAVObject* shipRoot = nullptr;
+		{
+			auto data = a_ship->loadedData.LockRead();
+			shipRoot = *data ? (*data)->data3D.get() : nullptr;
+		}
+		if (!camera || !camera->cameraRoot || !shipRoot) {
+			return;
+		}
+		const auto  inverse = shipRoot->world.rotate.Transpose();
+		const auto& cam = camera->cameraRoot->world.rotate;
+		const RE::NiPoint3 axes[3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+		float              now[9];
+		for (int i = 0; i < 3; ++i) {
+			const auto v = inverse * (cam * axes[i]);
+			now[i * 3] = v.x;
+			now[i * 3 + 1] = v.y;
+			now[i * 3 + 2] = v.z;
+		}
+		static float s_last[9]{};
+		static int   s_lines = 0;
+		float        change = 0;
+		for (int i = 0; i < 9; ++i) {
+			change = std::max(change, std::fabs(now[i] - s_last[i]));
+		}
+		if (change > 0.08f && s_lines < 200) {
+			++s_lines;
+			std::copy(now, now + 9, s_last);
+			REX::INFO("Camera vs ship: camX ({:.2f} {:.2f} {:.2f}) camY ({:.2f} {:.2f} {:.2f}) camZ ({:.2f} {:.2f} {:.2f})", now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8]);
+		}
+	}
+
 	// --- The on-screen "HOLD [Y] GRAV JUMP" prompt ---
 	std::atomic_int  g_promptDebug{ 0 };  // harness only: 1 = always show, 2 = show as the mission jump
 	std::atomic_bool g_promptPending{ false };
@@ -1381,6 +1417,7 @@ namespace
 				why = "a grav jump is in progress";  // the game's jump state values drop back to idle during the tunnel; its stage events are the reliable signal
 			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
 				LogCameraState();
+				LogCameraAgainstShip(ship);
 				static Clock::time_point s_scanned{};
 				if (Clock::now() - s_scanned > std::chrono::seconds(2)) {
 					s_scanned = Clock::now();
