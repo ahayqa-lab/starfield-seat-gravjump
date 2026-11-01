@@ -24,6 +24,7 @@
 #include <future>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <sstream>
 
 #include "guard.h"
@@ -2028,9 +2029,10 @@ namespace
 			std::vector<PlanetMarker> best;
 			int                       stable = 0;
 			const auto                began = Clock::now();
-			for (int i = 0; i < 12; ++i) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(700));
+			for (int i = 0; i < 24; ++i) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
 				auto read = ReadMarkersFromOpenMap();
+				REX::INFO("Landing sites: poll {} after {} ms: {} marker(s)", i + 1, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count(), read.size());
 				if (!read.empty() && read.size() == best.size()) {
 					++stable;
 				} else {
@@ -2039,7 +2041,7 @@ namespace
 				if (!read.empty()) {
 					best = std::move(read);
 				}
-				if (stable >= 2) {
+				if (stable >= 1) {  // two reads in a row agree
 					break;
 				}
 			}
@@ -3385,6 +3387,62 @@ namespace
 				std::this_thread::sleep_for(std::chrono::seconds(4));
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
+			}).detach();
+		} else if (a_config.scenario == "findpath") {
+			// How do we get from the star map menu object to the marker elements without scanning the whole process? A breadth-first walk over the pointers
+			// (each object's first 0x400 bytes), looking for an object that starts with the BodyPOIDef element vtable; the pointer path to it is logged.
+			Report("findpath: asking for the star map");
+			RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow);
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(12));
+				const auto menuAddress = OnGameThread<std::uintptr_t>([] { return reinterpret_cast<std::uintptr_t>(GetStarMap()); }, std::chrono::seconds(5)).value_or(0);
+				Report(std::format("findpath: the star map object is at {:X}", menuAddress));
+				if (menuAddress) {
+					const auto                                    base = REL::Offset(0).address();
+					const std::uint64_t                           target = base + 0x4C93788;
+					struct Node
+					{
+						std::uintptr_t address;
+						int            parent;
+						std::size_t    offset;  // in the parent
+						int            depth;
+					};
+					std::vector<Node>                nodes{ { menuAddress, -1, 0, 0 } };
+					std::unordered_set<std::uintptr_t> seen{ menuAddress };
+					int                              found = 0;
+					for (std::size_t n = 0; n < nodes.size() && n < 40000 && found < 4; ++n) {
+						std::uint64_t block[0x80]{};  // 0x400 bytes
+						if (!SafeRead(nodes[n].address, block, sizeof(block))) {
+							continue;
+						}
+						if (block[0] == target && n > 0) {
+							std::string path;
+							for (int k = static_cast<int>(n); k > 0; k = nodes[k].parent) {
+								path = std::format(" -> +{:X}", nodes[k].offset) + path;
+							}
+							Report(std::format("findpath: FOUND an element at {:X}, depth {}, path from the menu:{}", nodes[n].address, nodes[n].depth, path));
+							++found;
+							continue;
+						}
+						if (nodes[n].depth >= 6) {
+							continue;
+						}
+						for (std::size_t q = 0; q < 0x80; ++q) {
+							const auto v = block[q];
+							if (v > 0x10000 && v < 0x7FFFFFFE0000ull && (v & 7) == 0 && !seen.count(static_cast<std::uintptr_t>(v)) && !(v >= base && v < base + 0x8000000)) {
+								seen.insert(static_cast<std::uintptr_t>(v));
+								nodes.push_back({ static_cast<std::uintptr_t>(v), static_cast<int>(n), q * 8, nodes[n].depth + 1 });
+							}
+						}
+					}
+					Report(std::format("findpath: walked {} object(s), found {}", nodes.size(), found));
+				}
+				OnGameThread<bool>([] {
+					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide);
+					return true;
+				});
+				std::this_thread::sleep_for(std::chrono::seconds(3));
+				Report("findpath: done");
 			}).detach();
 		} else if (a_config.scenario == "markers") {
 			// The whole right-hand list pipeline: the star map is opened invisibly, the markers are read, the map is closed.
