@@ -1603,6 +1603,110 @@ namespace
 		REX::INFO("Landing survey ends");
 	}
 
+	// --- Dev survey: where does the game keep the surface map's markers? (Caps Lock, only with DevKeys=1 in the ini) ---
+	// With the star map open on a planet, the names of its markers ("Science Outpost" ...) are searched for in memory. Around every place a name is found,
+	// and around every pointer to it, the raw memory is written to the log, to work out the marker structure and its list.
+	std::string Printable(std::uintptr_t a_address, std::size_t a_max)
+	{
+		char buffer[96]{};
+		if (a_max > 90 || !SafeRead(a_address, buffer, a_max)) {
+			return {};
+		}
+		std::string out;
+		for (std::size_t i = 0; i < a_max && buffer[i]; ++i) {
+			if (buffer[i] < 0x20 || buffer[i] > 0x7E) {
+				return out.size() >= 3 ? out : std::string{};
+			}
+			out += buffer[i];
+		}
+		return out.size() >= 3 ? out : std::string{};
+	}
+
+	void DumpAround(std::uintptr_t a_address, std::size_t a_before, std::size_t a_after, const char* a_why)
+	{
+		const auto moduleBase = REL::Offset(0).address();
+		REX::INFO("Marker survey: --- {} at {:X} (dump from -{:X} to +{:X}) ---", a_why, a_address, a_before, a_after);
+		for (std::ptrdiff_t off = -static_cast<std::ptrdiff_t>(a_before); off < static_cast<std::ptrdiff_t>(a_after); off += 8) {
+			std::uint64_t q = 0;
+			if (!SafeRead(a_address + off, q)) {
+				continue;
+			}
+			if (q == 0) {
+				continue;
+			}
+			std::string note;
+			if (q >= moduleBase && q < moduleBase + 0x8000000) {
+				note = std::format("module +{:X}", q - moduleBase);
+			} else if (q > 0x10000 && q < 0x7FFFFFFE0000ull) {
+				for (std::size_t add : { std::size_t(0), std::size_t(8), std::size_t(0x10), std::size_t(0x18), std::size_t(0x20) }) {
+					if (const auto text = Printable(q + add, 64); !text.empty()) {
+						note = std::format("-> +{:X} \"{}\"", add, text);
+						break;
+					}
+				}
+				if (note.empty()) {
+					std::uint64_t first = 0;
+					if (SafeRead(q, first) && first >= moduleBase && first < moduleBase + 0x8000000) {
+						note = std::format("-> object, vtable module +{:X}", first - moduleBase);
+					}
+				}
+			}
+			const auto u32 = static_cast<std::uint32_t>(q);
+			if (note.empty() && (q >> 32) == 0 && u32 > 0x1000 && RE::TESForm::LookupByID(u32)) {
+				note = std::format("form {:08X} \"{}\"", u32, DestinationName(u32));
+			}
+			REX::INFO("Marker survey:   {:+05X}: {:016X} {}", off, q, note);
+		}
+	}
+
+	void SurveyMarkerStrings()
+	{
+		REX::INFO("Marker survey begins (searching the memory for the marker names)");
+		static const char* const names[] = { "Science Outpost", "Industrial Outpost", "Mast District" };
+		for (const auto name : names) {
+			std::uintptr_t hits[24]{};
+			const auto     n = FindBytesInProcess(name, std::strlen(name), hits, 24);
+			REX::INFO("Marker survey: \"{}\" found {} time(s)", name, n);
+			for (std::size_t i = 0; i < n && i < 4; ++i) {
+				DumpAround(hits[i], 0x10, 0x30, "the text itself");
+				std::uintptr_t refs[12]{};
+				const auto     m = FindQwordInProcess(hits[i], refs, 12);
+				REX::INFO("Marker survey: {} pointer(s) to the text at {:X}", m, hits[i]);
+				for (std::size_t r = 0; r < m && r < 3; ++r) {
+					DumpAround(refs[r], 0x40, 0x80, "around a pointer to the text");
+				}
+			}
+		}
+		REX::INFO("Marker survey ends");
+	}
+
+	void StartDevKeys()
+	{
+		bool        enabled = false;
+		std::ifstream in(R"(Data\SFSE\Plugins\SLP_ShipLaunch.ini)");
+		for (std::string line; std::getline(in, line);) {
+			line = line.substr(0, line.find(';'));
+			if (line.starts_with("DevKeys=")) {
+				enabled = line.size() > 8 && line[8] == '1';
+			}
+		}
+		if (!enabled) {
+			return;
+		}
+		REX::INFO("Dev keys are on: Caps Lock runs the marker survey (open the star map on a planet first)");
+		std::thread([] {
+			bool was = false;
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(60));
+				const bool down = IsKeyDown(0x14);  // VK_CAPITAL
+				if (down && !was) {
+					SurveyMarkerStrings();
+				}
+				was = down;
+			}
+		}).detach();
+	}
+
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
 	bool              g_panelOpen = false;  // game thread only
 	bool              g_headRestSet = false;
@@ -1910,6 +2014,7 @@ namespace
 
 	void StartPromptTicker()
 	{
+		StartDevKeys();
 		std::thread([] {
 			while (true) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(50));
