@@ -1242,6 +1242,83 @@ namespace
 		return cache.plan;
 	}
 
+	// --- Neighbouring star systems (one jump away) ---
+	// The game's own check on a one-leg route to each star tells the distance from the ship's system (0 = the ship's own system) and whether the
+	// ship's range reaches it (result 2 = too far). No star map is involved.
+	struct Neighbour
+	{
+		std::uint32_t system;
+		float         distance;  // parsecs
+		int           result;    // 0 reachable now, 1 not enough fuel, 3 other
+	};
+	std::mutex             g_nearbyLock;
+	std::vector<Neighbour> g_nearby;           // sorted by distance
+	std::uint32_t          g_nearbyHome{ 0 };  // the ship's own system
+
+	void ScanNeighbours(RE::TESObjectREFR* a_ship)
+	{
+		const auto handler = RE::TESDataHandler::GetSingleton();
+		if (!handler) {
+			return;
+		}
+		const auto&            stars = handler->formArrays[std::to_underlying(RE::FormType::kSTDT)].formArray;
+		std::vector<Neighbour> found;
+		std::uint32_t          home = 0;
+		int                    checked = 0;
+		for (const auto& star : stars) {
+			if (!star) {
+				continue;
+			}
+			const auto    id = star->GetFormID();
+			JumpCheckInfo info{};
+			const int     result = CheckLegs(a_ship, { RouteLeg{ id, id } }, info);
+			++checked;
+			if (info.distance <= 0.0f) {
+				home = id;
+			} else if (result != 2) {
+				found.push_back({ id, info.distance, result });
+			}
+		}
+		std::sort(found.begin(), found.end(), [](const Neighbour& a, const Neighbour& b) { return a.distance < b.distance; });
+		static std::uint32_t s_lastHome = 0xFFFFFFFF;
+		static std::size_t   s_lastCount = ~std::size_t(0);
+		if (home != s_lastHome || found.size() != s_lastCount) {
+			s_lastHome = home;
+			s_lastCount = found.size();
+			std::string list;
+			for (const auto& n : found) {
+				list += std::format(" {}({:.1f}pc{})", DestinationName(n.system), n.distance, n.result == 0 ? "" : n.result == 1 ? ",fuel" : ",?");
+			}
+			REX::INFO("Neighbours: ship in system {:08X} ({}); {} stars checked; {} one jump away:{}", home, home ? DestinationName(home) : "unknown", checked, found.size(), list);
+		}
+		std::scoped_lock lock{ g_nearbyLock };
+		g_nearby = std::move(found);
+		g_nearbyHome = home;
+	}
+
+	// Logs which camera state the player has, whenever it changes (to find out what the free look in the pilot seat is).
+	void LogCameraState()
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera) {
+			return;
+		}
+		int index = -1;
+		for (int i = 0; i < static_cast<int>(RE::CameraState::kTotal); ++i) {
+			if (camera->cameraStates[i] == camera->currentState) {
+				index = i;
+				break;
+			}
+		}
+		static int s_last = -2;
+		static int s_lines = 0;
+		if (index != s_last && s_lines < 120) {
+			s_last = index;
+			++s_lines;
+			REX::INFO("Camera state: {} (index {}, pointer {:p})", index, index, camera->currentState);
+		}
+	}
+
 	// --- The on-screen "HOLD [Y] GRAV JUMP" prompt ---
 	std::atomic_int  g_promptDebug{ 0 };  // harness only: 1 = always show, 2 = show as the mission jump
 	std::atomic_bool g_promptPending{ false };
@@ -1295,6 +1372,12 @@ namespace
 			} else if (Clock::now().time_since_epoch().count() < g_jumpBusyUntil.load()) {
 				why = "a grav jump is in progress";  // the game's jump state values drop back to idle during the tunnel; its stage events are the reliable signal
 			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
+				LogCameraState();
+				static Clock::time_point s_scanned{};
+				if (Clock::now() - s_scanned > std::chrono::seconds(2)) {
+					s_scanned = Clock::now();
+					ScanNeighbours(ship);
+				}
 				g_readHudUntil = (Clock::now() + std::chrono::milliseconds(600)).time_since_epoch().count();
 				if (const auto bar = GetHudBar()) {
 					NoteFocus(*bar);
