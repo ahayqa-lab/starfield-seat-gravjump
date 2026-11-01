@@ -1467,6 +1467,100 @@ namespace
 		return true;
 	}
 
+	// --- Quests with a place to go to (read-only survey, to the log) ---
+	// The game keeps a table of the star map targets of the quests that have one (std::map<quest id, std::set<place id>>, the same table the "Mission" jump reads
+	// for the active quest). This walks all of it once: which quests, their flags, their places and the system each place is in.
+	struct TreeNode  // MSVC std::map / std::set node, as far as it is read here
+	{
+		static constexpr std::size_t kLeft = 0x00, kParent = 0x08, kRight = 0x10, kIsNil = 0x19;
+	};
+
+	bool NodeIsNil(std::uintptr_t a_node)
+	{
+		std::uint8_t nil = 1;
+		return !a_node || !SafeRead(a_node + TreeNode::kIsNil, nil) || nil != 0;
+	}
+
+	// the next node in order (the head node's left is the first node, the head is "nil")
+	std::uintptr_t NextNode(std::uintptr_t a_node)
+	{
+		std::uintptr_t right = 0;
+		if (!SafeRead(a_node + TreeNode::kRight, right)) {
+			return 0;
+		}
+		if (!NodeIsNil(right)) {
+			std::uintptr_t n = right, left = 0;
+			for (int guard = 0; guard < 64 && SafeRead(n + TreeNode::kLeft, left) && !NodeIsNil(left); ++guard) {
+				n = left;
+			}
+			return n;
+		}
+		std::uintptr_t n = a_node, parent = 0;
+		for (int guard = 0; guard < 64 && SafeRead(n + TreeNode::kParent, parent) && !NodeIsNil(parent); ++guard) {
+			std::uintptr_t parentRight = 0;
+			if (!SafeRead(parent + TreeNode::kRight, parentRight) || parentRight != n) {
+				return parent;
+			}
+			n = parent;
+		}
+		return 0;
+	}
+
+	void SurveyQuestTargets()
+	{
+		const auto     base = REL::Offset(0).address();
+		std::uintptr_t head = 0;
+		std::uint32_t  active = 0;
+		SafeRead(base + kActiveQuestId, active);
+		if (!SafeRead(base + kQuestTargetTable, head) || !head) {
+			REX::INFO("Quest survey: the quest target table was not found");
+			return;
+		}
+		std::uintptr_t node = 0;
+		SafeRead(head + TreeNode::kLeft, node);
+		int quests = 0, places = 0;
+		REX::INFO("Quest survey begins (the active quest is {:08X} {})", active, active ? DestinationName(active) : "none");
+		for (int guard = 0; guard < 400 && !NodeIsNil(node); ++guard, node = NextNode(node)) {
+			std::uint32_t quest = 0;
+			std::uintptr_t setHead = 0;
+			if (!SafeRead(node + 0x20, quest) || !SafeRead(node + 0x28, setHead) || !setHead) {
+				continue;
+			}
+			++quests;
+			std::uint16_t flags = 0;
+			std::uint8_t  type = 0;
+			std::int8_t   priority = 0;
+			if (const auto form = RE::TESForm::LookupByID(quest); form && form->GetFormType() == RE::FormType::kQUST) {
+				const auto q = static_cast<RE::TESQuest*>(form);
+				flags = q->data.flags;
+				type = q->data.questType;
+				priority = q->data.priority;
+			}
+			std::string where;
+			std::uintptr_t first = 0, p = 0;
+			SafeRead(setHead + TreeNode::kLeft, first);
+			p = first;
+			for (int g2 = 0; g2 < 40 && !NodeIsNil(p); ++g2, p = NextNode(p)) {
+				std::uint32_t place = 0;
+				if (!SafeRead(p + 0x1C, place)) {
+					continue;
+				}
+				++places;
+				const auto    form = RE::TESForm::LookupByID(place);
+				const auto    ftype = form ? form->GetFormType() : RE::FormType::kNONE;
+				std::uint32_t system = 0;
+				if (ftype == RE::FormType::kSTDT) {
+					system = place;
+				} else if (ftype == RE::FormType::kPNDT) {
+					system = SystemOfPlanet(place);
+				}
+				where += std::format(" [{:08X} {} type {} system {}]", place, DestinationName(place), static_cast<int>(ftype), system ? DestinationName(system) : "?");
+			}
+			REX::INFO("Quest {:08X} \"{}\"{} flags {:04X} type {} priority {}:{}", quest, DestinationName(quest), quest == active ? " (ACTIVE)" : "", flags, type, priority, where);
+		}
+		REX::INFO("Quest survey ends: {} quest(s) with star map targets, {} place(s)", quests, places);
+	}
+
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
 	bool              g_panelOpen = false;  // game thread only
 	bool              g_headRestSet = false;
@@ -1515,6 +1609,11 @@ namespace
 		}
 		if (!g_panelOpen && left > kOpenDegrees) {
 			g_panelOpen = true;
+			static bool s_surveyed = false;
+			if (!s_surveyed) {
+				s_surveyed = true;
+				RunGuarded([](void*) { SurveyQuestTargets(); }, nullptr, "quest survey");
+			}
 		} else if (g_panelOpen && left < kCloseDegrees) {
 			g_panelOpen = false;
 		}
