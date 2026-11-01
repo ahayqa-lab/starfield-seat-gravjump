@@ -102,6 +102,7 @@ namespace
 
 	std::atomic_bool      g_starMapOpen = false;
 	std::atomic_bool      g_courseCheckPending = false;  // a jump has arrived: the plotted course is checked against where the ship is
+	bool                  g_rightOpen = false;  // the right-hand (landing) list is open: game thread only
 	std::atomic_bool      g_seatJump = false;  // a jump started with the seat key is under way (it may go to a mission, or stop short of the course's end)
 	std::mutex            g_courseLock;
 	std::vector<RouteLeg> g_rememberedCourse;  // guarded by g_courseLock
@@ -1243,6 +1244,11 @@ namespace
 		if (!IsGameplayReady() || IsBlockingMenuOpen()) {
 			return;
 		}
+		if (g_rightOpen) {  // looking to the right is for landing: the jump key must not start a grav jump (landing itself is not built yet)
+			REX::INFO("Seat key held while the landing list is open: landing is not available yet");
+			HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
+			return;
+		}
 		const char* why = "";
 		const auto  ship = GetHelmShip(true, &why);
 		if (!ship) {
@@ -1931,6 +1937,131 @@ namespace
 		REX::INFO("Object survey ends");
 	}
 
+	// --- The planet in orbit: its landing sites (the right-hand list) ---
+	// The map builds the planet's markers only while it is open, so the star map is opened for a moment with the game's own menu message (kept invisible by the
+	// UI thread), the marker objects (NestedUIValue<StarMap::BodyPOIDef>, found by their vtable) are read, and the map is closed again.
+	struct PlanetMarker
+	{
+		std::string   name;
+		std::string   suffix;  // " [Explored]" for places the player knows
+		std::string   quest;   // the quest line shown with the marker, if any
+		double        lat{ 0 };  // radians
+		double        lon{ 0 };
+		std::uint32_t type{ 0 };
+		std::uint32_t formId{ 0 };
+	};
+	std::mutex                g_markersLock;
+	std::vector<PlanetMarker> g_markers;                 // guarded by g_markersLock
+	int                       g_markersFetchedGen = -1;  // guarded by g_markersLock
+	std::atomic_int           g_markersGeneration{ 0 };  // bumped when the ship arrives somewhere: the list is read again
+	std::atomic_bool          g_fetching{ false };
+	std::atomic_bool          g_fetchMapOpen{ false };   // the UI thread keeps the map invisible while this is set
+	Clock::time_point         g_fetchFailedAt{};
+
+	std::string ReadEntryText(std::uintptr_t a_entry)
+	{
+		char buffer[96]{};
+		if (!a_entry || !SafeRead(a_entry + 0x18, buffer, 80)) {
+			return {};
+		}
+		std::string out;
+		for (std::size_t i = 0; i < 80 && buffer[i]; ++i) {
+			if (buffer[i] < 0x20 || buffer[i] > 0x7E) {
+				return {};
+			}
+			out += buffer[i];
+		}
+		return out;
+	}
+
+	std::vector<PlanetMarker> ReadMarkersFromOpenMap()
+	{
+		std::vector<PlanetMarker> out;
+		const auto                base = REL::Offset(0).address();
+		static std::uint64_t      vtable = 0;
+		vtable = base + 0x4C93788;  // NestedUIValue<StarMap::BodyPOIDef>
+		static std::uintptr_t     hits[256];
+		static std::uint64_t      which[256];
+		const auto                n = FindAnyQwordInProcess(&vtable, 1, hits, which, 256);
+		for (std::size_t i = 0; i < n; ++i) {
+			const auto    e = hits[i];
+			std::uint64_t self = 0, name = 0, suffix = 0, quest = 0;
+			if (!SafeRead(e + 0x48, self) || self != e || !SafeRead(e + 0x58, name) || !name) {
+				continue;  // not a real element (a stray copy of the vtable pointer)
+			}
+			PlanetMarker m;
+			m.name = ReadEntryText(static_cast<std::uintptr_t>(name));
+			if (m.name.empty()) {
+				continue;
+			}
+			if (SafeRead(e + 0x78, suffix)) {
+				m.suffix = ReadEntryText(static_cast<std::uintptr_t>(suffix));
+			}
+			if (SafeRead(e + 0x98, quest)) {
+				m.quest = ReadEntryText(static_cast<std::uintptr_t>(quest));
+			}
+			std::uint64_t latBits = 0, lonBits = 0;
+			SafeRead(e + 0xB8, latBits);
+			SafeRead(e + 0xD8, lonBits);
+			std::memcpy(&m.lat, &latBits, 8);
+			std::memcpy(&m.lon, &lonBits, 8);
+			SafeRead(e + 0xF8, m.type);
+			SafeRead(e + 0x118, m.formId);
+			const bool known = std::any_of(out.begin(), out.end(), [&](const PlanetMarker& o) { return o.name == m.name && std::fabs(o.lat - m.lat) < 1e-6; });
+			if (!known) {
+				out.push_back(std::move(m));
+			}
+		}
+		return out;
+	}
+
+	void StartMarkerFetch()
+	{
+		if (g_fetching.exchange(true)) {
+			return;
+		}
+		std::thread([] {
+			const auto generation = g_markersGeneration.load();
+			REX::INFO("Landing sites: opening the star map (invisibly) to read the planet's markers");
+			g_fetchMapOpen = true;
+			SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow); });
+			std::vector<PlanetMarker> best;
+			int                       stable = 0;
+			const auto                began = Clock::now();
+			for (int i = 0; i < 12; ++i) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(700));
+				auto read = ReadMarkersFromOpenMap();
+				if (!read.empty() && read.size() == best.size()) {
+					++stable;
+				} else {
+					stable = 0;
+				}
+				if (!read.empty()) {
+					best = std::move(read);
+				}
+				if (stable >= 2) {
+					break;
+				}
+			}
+			REX::INFO("Landing sites: {} marker(s) read in {} ms", best.size(), std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count());
+			for (const auto& m : best) {
+				REX::INFO("Landing sites:   \"{}\"{} lat {:.4f} lon {:.4f} type {} id {:08X}{}", m.name, m.suffix, m.lat, m.lon, m.type, m.formId, m.quest.empty() ? "" : " quest: " + m.quest);
+			}
+			SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide); });
+			std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+			g_fetchMapOpen = false;
+			if (best.empty()) {
+				g_fetchFailedAt = Clock::now();
+			}
+			{
+				std::scoped_lock lock{ g_markersLock };
+				g_markers = std::move(best);
+				g_markersFetchedGen = generation;
+			}
+			g_fetching = false;
+		}).detach();
+	}
+
 	void StartDevKeys()
 	{
 		bool        enabled = false;
@@ -1975,6 +2106,8 @@ namespace
 	float             g_headRest = 0.0f;    // the yaw of the normal view, taken when the player sits down
 	Clock::time_point g_headLastAtHelm{};
 	std::uint32_t     g_panelSelected = 0;
+	Panel::State      g_panelStateRight;    // protected by g_hudShare; the UI thread draws it
+	int               g_rightSelected = 0;
 	constexpr float   kLightYearsPerParsec = 3.2616f;
 	constexpr float   kOpenDegrees = 25.0f;   // the head is turned this far left: the list opens
 	constexpr float   kCloseDegrees = 15.0f;  // ... and closes again below this
@@ -2006,6 +2139,7 @@ namespace
 				g_selectedSystem = 0;
 				std::scoped_lock lock{ a_lock };
 				g_panelState = {};
+				g_panelStateRight = {};
 				return;
 			}
 		}
@@ -2025,20 +2159,23 @@ namespace
 		} else if (g_panelOpen && left < kCloseDegrees) {
 			g_panelOpen = false;
 		}
-		// Looking to the right is for the planet in orbit (landing): for now only a read-only survey of its landing sites runs, the first time.
-		static bool s_rightOpen = false;
-		if (!s_rightOpen && left < -kOpenDegrees) {
-			s_rightOpen = true;
-			static bool s_landingSurveyed = false;
-			if (!s_landingSurveyed) {
-				s_landingSurveyed = true;
-				REX::INFO("Head turned to the right: landing survey starts");
-				std::thread([] { SurveyLandingMarkers(); }).detach();  // a whole-memory scan: not on the game thread
-			}
-		} else if (s_rightOpen && left > -kCloseDegrees) {
-			s_rightOpen = false;
+		// Looking to the right is for the planet in orbit: its landing sites.
+		if (!g_rightOpen && left < -kOpenDegrees) {
+			g_rightOpen = true;
+		} else if (g_rightOpen && left > -kCloseDegrees) {
+			g_rightOpen = false;
 		}
-		SeatInput::Listen(g_panelOpen);
+		if (g_rightOpen && !g_fetching.load() && now - g_fetchFailedAt > std::chrono::seconds(20)) {
+			bool stale = false;
+			{
+				std::scoped_lock lock{ g_markersLock };
+				stale = g_markersFetchedGen != g_markersGeneration.load();
+			}
+			if (stale && !IsBlockingMenuOpen()) {
+				StartMarkerFetch();
+			}
+		}
+		SeatInput::Listen(g_panelOpen || g_rightOpen);
 		Panel::State state;
 		if (g_panelOpen) {
 			std::vector<Neighbour> list;
@@ -2077,19 +2214,54 @@ namespace
 			state.key = SeatInput::KeyLabel();
 		}
 		g_selectedSystem = state.open ? g_panelSelected : 0;
+
+		Panel::State right;
+		if (g_rightOpen) {
+			right.open = true;
+			right.title = "LANDING SITES";
+			std::vector<PlanetMarker> markers;
+			bool                      ready = false;
+			{
+				std::scoped_lock lock{ g_markersLock };
+				markers = g_markers;
+				ready = g_markersFetchedGen == g_markersGeneration.load();
+			}
+			if (!ready || markers.empty()) {
+				right.rows.push_back({ g_fetching.load() || !ready ? "READING THE MAP..." : "NO SITES FOUND", 0.0f, 0, 0, "..." });
+				right.selected = 0;
+			} else {
+				if (!g_panelOpen) {
+					g_rightSelected += SeatInput::TakeSelectionDelta();
+				}
+				g_rightSelected = std::clamp(g_rightSelected, 0, static_cast<int>(markers.size()) - 1);
+				for (const auto& m : markers) {
+					const bool explored = m.suffix.find("xplored") != std::string::npos;
+					right.rows.push_back({ Upper(m.name), 0.0f, 0, 0, explored ? "EXPLORED" : "" });
+					if (right.rows.back().detail.empty()) {
+						right.rows.back().detail = " ";  // keep the distance column empty
+					}
+				}
+				right.selected = g_rightSelected;
+				right.header = std::format("{} SITES", markers.size());
+				right.note = "LANDING COMING SOON";
+			}
+		}
 		std::scoped_lock lock{ a_lock };
 		g_panelState = std::move(state);
+		g_panelStateRight = std::move(right);
 	}
 
 	// Not at the helm (or a jump runs): the list is closed.
 	void ClosePanel(std::mutex& a_lock)
 	{
-		if (g_panelOpen || g_selectedSystem.load()) {
+		if (g_panelOpen || g_rightOpen || g_selectedSystem.load()) {
 			g_panelOpen = false;
+			g_rightOpen = false;
 			g_selectedSystem = 0;
 			SeatInput::Listen(false);
 			std::scoped_lock lock{ a_lock };
 			g_panelState = {};
+			g_panelStateRight = {};
 		}
 	}
 
@@ -2229,6 +2401,11 @@ namespace
 			Prompt::Forget();  // the HUD it lived in is closing or new: nothing is touched in it, the leftover is swept later
 			HudUi::Detach();
 		}
+		if (g_fetchMapOpen.load()) {  // the star map is open only to be read: never visible
+			if (const auto menu = GetStarMap()) {
+				SetInterfaceVisible(menu, false);
+			}
+		}
 		if (g_promptBroken.load() || Clock::now().time_since_epoch().count() < g_hudReadyAt.load()) {
 			return;
 		}
@@ -2271,7 +2448,14 @@ namespace
 			panel = g_panelState;
 		}
 		panel.hold = state.hold;
-		Panel::Update(panel);
+		Panel::Update(Panel::Side::Left, panel);
+		Panel::State panelRight;
+		{
+			std::scoped_lock lock{ g_hudShare };
+			panelRight = g_panelStateRight;
+		}
+		panelRight.hold = state.hold;
+		Panel::Update(Panel::Side::Right, panelRight);
 	}
 
 	void StartPromptTicker()
@@ -2348,6 +2532,7 @@ namespace
 				}
 				if (a_event.state == kGravJumpArrived) {
 					g_courseCheckPending = true;  // checked on the game thread once the ship is back at the helm
+					++g_markersGeneration;         // another planet: its landing sites are read again
 				}
 				if (a_event.state == kGravJumpArrived && !g_seatJump.exchange(false)) {
 					AddRecentCourse(GetRememberedCourse(), "arrived");  // the panel's recent destinations: only for a jump along the remembered course
@@ -3201,6 +3386,25 @@ namespace
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
 			}).detach();
+		} else if (a_config.scenario == "markers") {
+			// The whole right-hand list pipeline: the star map is opened invisibly, the markers are read, the map is closed.
+			Report("markers: starting the fetch");
+			StartMarkerFetch();
+			std::thread([] {
+				for (int i = 1; i <= 40; ++i) {
+					std::this_thread::sleep_for(std::chrono::seconds(1));
+					if (!g_fetching.load()) {
+						break;
+					}
+				}
+				std::scoped_lock lock{ g_markersLock };
+				Report(std::format("markers: fetch finished, {} marker(s):", g_markers.size()));
+				for (const auto& m : g_markers) {
+					Report(std::format("markers:   {}{} | quest: {} | lat {:.4f} lon {:.4f} | type {} | id {:08X}", m.name, m.suffix, m.quest, m.lat, m.lon, m.type, m.formId));
+				}
+				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
+				Report(std::format("markers: afterwards the star map is {}", open ? "STILL OPEN" : "closed"));
+			}).detach();
 		} else if (a_config.scenario == "sources") {
 			// The event source objects (global singletons in the game's static data) of the landing-related events, and who is listening to each while the map is open.
 			Report("sources: asking for the star map");
@@ -3235,10 +3439,9 @@ namespace
 					}
 					Report(std::format("sources: {} at module + {:X}: qwords {:X} {:X} {:X} {:X} {:X}", sources[k].name, hits[i] - base, q[1], q[2], q[3], q[4], q[5]));
 					// the listeners: a BSTArray of sink pointers starting at +8 (data pointer, then two 32-bit counts)
-					const auto data = static_cast<std::uintptr_t>(q[1]);
-					const auto size = static_cast<std::uint32_t>(q[2] >> 32);
-					const auto cap = static_cast<std::uint32_t>(q[2]);
-					for (std::uint32_t s = 0; data > 0x10000 && s < 16 && s < std::max(size, cap); ++s) {
+					const auto data = static_cast<std::uintptr_t>(q[2]);
+					const auto size = static_cast<std::uint32_t>(q[1] & 0xFFFFFFFF);
+					for (std::uint32_t s = 0; data > 0x10000 && s < 16 && s < size; ++s) {
 						std::uint64_t sink = 0, vtable = 0, process = 0;
 						if (!SafeRead(data + 8ull * s, sink) || sink < 0x10000) {
 							continue;

@@ -16,8 +16,6 @@ namespace Panel
 
 		constexpr std::uint32_t kOrange = 0xFF7A1A;
 		constexpr std::uint32_t kAlert = 0xFF3A2A;
-		constexpr double        kX = 90.0;       // stage coordinates
-		constexpr double        kY = 620.0;
 		constexpr double        kWidth = 330.0;
 		constexpr double        kRow = 24.0;
 		constexpr int           kShown = 9;       // rows visible at once
@@ -33,22 +31,6 @@ namespace Panel
 		constexpr double kTriBase = 0.84;  // resting scale: a gap between neighbours
 		constexpr double kPi = 3.14159265358979;
 
-		HudUi::Layer& Layer()
-		{
-			static auto* layer = new HudUi::Layer;  // never destroyed at exit (see prompt.cpp)
-			return *layer;
-		}
-		HudUi::Layer& Tris()
-		{
-			static auto* layer = new HudUi::Layer;
-			return *layer;
-		}
-		State g_drawn;
-		State g_last;
-		bool  g_visible = false;
-		bool  g_animating = false;
-		Clock::time_point g_animStart{};
-
 		struct Tri
 		{
 			double        cx, cy;      // resting centre (layer coordinates)
@@ -60,7 +42,46 @@ namespace Panel
 			double        tl0;         // departure
 			std::uint32_t color;
 		};
-		std::vector<Tri> g_tris;
+
+		// one list on the screen: the left one (systems) or the right one (landing sites)
+		struct View
+		{
+			double            x{ 90.0 };   // stage coordinates
+			double            y{ 620.0 };
+			HudUi::Layer*     listLayer{ new HudUi::Layer };   // never destroyed at exit (see prompt.cpp)
+			HudUi::Layer*     triLayer{ new HudUi::Layer };
+			State             drawn;
+			State             last;
+			bool              visible{ false };
+			bool              animating{ false };
+			Clock::time_point animStart{};
+			std::vector<Tri>  tris;
+		};
+		View g_views[2];
+		int  g_side = 0;
+
+		View& V()
+		{
+			return g_views[g_side];
+		}
+		HudUi::Layer& ListLayer()
+		{
+			return *V().listLayer;
+		}
+		HudUi::Layer& TriLayer()
+		{
+			return *V().triLayer;
+		}
+
+		void InitViews()
+		{
+			static bool done = false;
+			if (!done) {
+				done = true;
+				g_views[0].x = 90.0;
+				g_views[1].x = 1920.0 - 90.0 - 330.0;  // the right edge mirrors the left
+			}
+		}
 
 		double PanelHeight(const State& a_state)
 		{
@@ -79,7 +100,7 @@ namespace Panel
 		// The triangles tile the list's own rectangle; only whole triangles that fit inside it are used.
 		void BuildTris(double a_w, double a_h)
 		{
-			g_tris.clear();
+			V().tris.clear();
 			std::mt19937                           rng(7);
 			std::uniform_real_distribution<double> rnd(0.0, 1.0);
 			constexpr std::uint32_t                palette[] = { 0xFF7A1A, 0xFF9B30, 0xFFB250, 0xF36418, 0xFFCB7C };
@@ -123,17 +144,17 @@ namespace Panel
 					}
 					t.tl0 = std::max(1.55 + 0.75 * dist + rnd(rng) * 0.08, after + 0.03);
 					t.color = palette[static_cast<int>(rnd(rng) * 5.0) % 5];
-					g_tris.push_back(t);
+					V().tris.push_back(t);
 				}
 			}
 		}
 
 		void DrawTris(double a_tp)
 		{
-			Tris().Clear();
+			TriLayer().Clear();
 			const double S = kTriSide;
 			const double H = S * 0.8660254;
-			for (const auto& t : g_tris) {
+			for (const auto& t : V().tris) {
 				double sc = 0.0, flip = 1.0, px = 0.0, py = 0.0;
 				if (a_tp < t.t0) {
 					continue;
@@ -170,18 +191,18 @@ namespace Panel
 				const double cx = t.cx + px;
 				const double cy = t.cy + py;
 				const HudUi::Poly pts = { { cx, cy + dy1 * sc * flip }, { cx - S / 2 * sc, cy + dy2 * sc * flip }, { cx + S / 2 * sc, cy + dy2 * sc * flip } };
-				Tris().StrokePolygon(5.0, t.color, 0.16, pts, true);  // the soft glow
-				Tris().StrokePolygon(2.0, t.color, 1.0, pts, true);   // the line
+				TriLayer().StrokePolygon(5.0, t.color, 0.16, pts, true);  // the soft glow
+				TriLayer().StrokePolygon(2.0, t.color, 1.0, pts, true);   // the line
 			}
 		}
 
 		bool Same(const State& a, const State& b)
 		{
-			if (a.open != b.open || a.selected != b.selected || a.note != b.note || std::fabs(a.hold - b.hold) > 0.01f || a.rows.size() != b.rows.size()) {
+			if (a.open != b.open || a.title != b.title || a.header != b.header || a.selected != b.selected || a.note != b.note || std::fabs(a.hold - b.hold) > 0.01f || a.rows.size() != b.rows.size()) {
 				return false;
 			}
 			for (std::size_t i = 0; i < a.rows.size(); ++i) {
-				if (a.rows[i].name != b.rows[i].name || a.rows[i].status != b.rows[i].status || a.rows[i].course != b.rows[i].course || std::fabs(a.rows[i].distance - b.rows[i].distance) > 0.05f) {
+				if (a.rows[i].name != b.rows[i].name || a.rows[i].detail != b.rows[i].detail || a.rows[i].status != b.rows[i].status || a.rows[i].course != b.rows[i].course || std::fabs(a.rows[i].distance - b.rows[i].distance) > 0.05f) {
 					return false;
 				}
 			}
@@ -191,7 +212,7 @@ namespace Panel
 		// a_tp: the animation's time in preview seconds, or a negative number for the finished list
 		void Draw(const State& a_state, double a_tp)
 		{
-			Layer().Clear();
+			ListLayer().Clear();
 			const bool   animated = a_tp >= 0.0;
 			const int    count = static_cast<int>(a_state.rows.size());
 			const int    first = std::clamp(a_state.selected - kShown / 2, 0, std::max(0, count - kShown));
@@ -220,66 +241,68 @@ namespace Panel
 				}
 			}
 
-			Layer().FillRect(0x000000, 0.45 * glassFade, 0, 0, kWidth, height);
+			ListLayer().FillRect(0x000000, 0.45 * glassFade, 0, 0, kWidth, height);
 			if (halo > 0.001) {  // the glow around the frame: two soft outlines outside it
-				Layer().OutlineRect(7.0, kOrange, 0.55 * halo, -5, -5, kWidth + 10, height + 10);
-				Layer().OutlineRect(3.5, kOrange, 0.9 * halo, -2.5, -2.5, kWidth + 5, height + 5);
+				ListLayer().OutlineRect(7.0, kOrange, 0.55 * halo, -5, -5, kWidth + 10, height + 10);
+				ListLayer().OutlineRect(3.5, kOrange, 0.9 * halo, -2.5, -2.5, kWidth + 5, height + 5);
 			}
-			Layer().OutlineRect(1.5, kOrange, 0.9 * glassFade, 0, 0, kWidth, height);
-			Layer().Text("NEARBY SYSTEMS", 16, 20, 11, kOrange, 0, textFade(16, 20));
-			Layer().Text(std::format("{} IN RANGE", count), kWidth - 16, 20, 8, kOrange, 2, 0.7 * textFade(kWidth - 16, 20));
+			ListLayer().OutlineRect(1.5, kOrange, 0.9 * glassFade, 0, 0, kWidth, height);
+			ListLayer().Text(a_state.title, 16, 20, 11, kOrange, 0, textFade(16, 20));
+			ListLayer().Text(a_state.header.empty() ? std::format("{} IN RANGE", count) : a_state.header, kWidth - 16, 20, 8, kOrange, 2, 0.7 * textFade(kWidth - 16, 20));
 			for (int i = first; i < last; ++i) {
 				const auto&  row = a_state.rows[i];
 				const double y = 48.0 + kRow * (i - first);
 				const auto   ink = row.status == 0 ? kOrange : kAlert;
 				const double f = textFade(mx, y + 9);
 				if (i == a_state.selected) {
-					Layer().FillRect(kOrange, 0.22 * f, 8, y - 2, kWidth - 16, kRow - 2);
-					Layer().OutlineRect(1.2, kOrange, 0.95 * f, 8, y - 2, kWidth - 16, kRow - 2);
+					ListLayer().FillRect(kOrange, 0.22 * f, 8, y - 2, kWidth - 16, kRow - 2);
+					ListLayer().OutlineRect(1.2, kOrange, 0.95 * f, 8, y - 2, kWidth - 16, kRow - 2);
 				}
 				if (row.course > 0) {  // on the plotted course: a small arrow in the left margin (a ring around it for the last system)
-					Layer().FillPolygon(kOrange, 0.95 * f, { { 9.5, y + 4.5 }, { 9.5, y + 13.5 }, { 15.5, y + 9.0 } });
+					ListLayer().FillPolygon(kOrange, 0.95 * f, { { 9.5, y + 4.5 }, { 9.5, y + 13.5 }, { 15.5, y + 9.0 } });
 					if (row.course == 2) {
-						Layer().StrokePolygon(1.2, kOrange, 0.9 * f, HudUi::Circle(12.5, y + 9.0, 7.0), true);
+						ListLayer().StrokePolygon(1.2, kOrange, 0.9 * f, HudUi::Circle(12.5, y + 9.0, 7.0), true);
 					}
 				}
-				Layer().Text(row.name, 22, y + 9, 9, ink, 0, (i == a_state.selected ? 1.0 : 0.75) * f);
-				Layer().Text(std::format("{:.1f} LY", row.distance), kWidth - 18, y + 9, 8, ink, 2, 0.8 * f);
+				ListLayer().Text(row.name, 22, y + 9, 9, ink, 0, (i == a_state.selected ? 1.0 : 0.75) * f);
+				ListLayer().Text(row.detail.empty() ? std::format("{:.1f} LY", row.distance) : row.detail, kWidth - 18, y + 9, 8, ink, 2, 0.8 * f);
 			}
 			if (first > 0) {
-				Layer().Text("^", kWidth * 0.5, 40, 8, kOrange, 1, 0.6 * textFade(mx, 40));
+				ListLayer().Text("^", kWidth * 0.5, 40, 8, kOrange, 1, 0.6 * textFade(mx, 40));
 			}
 			if (last < count) {
-				Layer().Text("v", kWidth * 0.5, 50.0 + kRow * (last - first), 8, kOrange, 1, 0.6 * textFade(mx, 50.0 + kRow * (last - first)));
+				ListLayer().Text("v", kWidth * 0.5, 50.0 + kRow * (last - first), 8, kOrange, 1, 0.6 * textFade(mx, 50.0 + kRow * (last - first)));
 			}
 			const bool   blocked = a_state.note.starts_with("NOT");
 			const auto   ink = blocked ? kAlert : kOrange;
 			const double fNote = textFade(16, height - 28);
-			Layer().Text(a_state.note, 16, height - 28, 9, ink, 0, 0.95 * fNote);
+			ListLayer().Text(a_state.note, 16, height - 28, 9, ink, 0, 0.95 * fNote);
 			if (a_state.selected >= 0 && a_state.selected < count && a_state.hasCourse && !blocked) {  // what this jump does to the plotted course
 				const int         c = a_state.rows[a_state.selected].course;
 				const char* const tag = c == 2 ? "ENDS YOUR COURSE" : c == 1 ? "ON YOUR COURSE" : "LEAVES YOUR COURSE";
-				Layer().Text(tag, kWidth - 16, height - 28, 8, kOrange, 2, (c == 0 ? 0.6 : 0.95) * fNote);
+				ListLayer().Text(tag, kWidth - 16, height - 28, 8, kOrange, 2, (c == 0 ? 0.6 : 0.95) * fNote);
 			}
 			// the hold bar: fills while the key is held
 			const double fBar = animated ? std::clamp((a_tp - (kUiIn + 0.5)) / 0.45, 0.0, 1.0) : 1.0;
-			Layer().OutlineRect(1.2, ink, 0.8 * fBar, 16, height - 16, kWidth - 32, 8);
+			ListLayer().OutlineRect(1.2, ink, 0.8 * fBar, 16, height - 16, kWidth - 32, 8);
 			if (a_state.hold > 0.0f) {
-				Layer().FillRect(ink, 0.8, 17, height - 15, (kWidth - 34) * std::min(1.0f, a_state.hold), 6);
+				ListLayer().FillRect(ink, 0.8, 17, height - 15, (kWidth - 34) * std::min(1.0f, a_state.hold), 6);
 			}
 		}
 	}
 
 	void Forget()
 	{
-		Layer().Forget();
-		Tris().Forget();
-		g_visible = false;
-		g_animating = false;
-		g_drawn = {};
+		for (auto& v : g_views) {
+			v.listLayer->Forget();
+			v.triLayer->Forget();
+			v.visible = false;
+			v.animating = false;
+			v.drawn = {};
+		}
 	}
 
-	void Update(const State& a_state)
+	static void UpdateView(const State& a_state)
 	{
 		struct FrameEnd
 		{
@@ -287,68 +310,79 @@ namespace Panel
 		} frameEnd;
 
 		if (!a_state.open || a_state.rows.empty() || !HudUi::Attach()) {
-			if (g_visible && HudUi::Attached()) {
-				if (Layer().Valid()) {
-					Layer().SetVisible(false);
+			if (V().visible && HudUi::Attached()) {
+				if (ListLayer().Valid()) {
+					ListLayer().SetVisible(false);
 				}
-				if (Tris().Valid()) {
-					Tris().SetVisible(false);
+				if (TriLayer().Valid()) {
+					TriLayer().SetVisible(false);
 				}
 			}
-			g_visible = false;
-			g_animating = false;
+			V().visible = false;
+			V().animating = false;
 			return;
 		}
-		if (!Tris().Valid() && !Tris().Create("SLP_UI_NearbyTris")) {  // created first, so it lies under the list
+		if (!TriLayer().Valid() && !TriLayer().Create("SLP_UI_NearbyTris")) {  // created first, so it lies under the list
 			return;
 		}
-		if (!Layer().Valid() && !Layer().Create("SLP_UI_Nearby")) {
+		if (!ListLayer().Valid() && !ListLayer().Create("SLP_UI_Nearby")) {
 			return;
 		}
-		g_last = a_state;
-		if (!g_visible) {  // it has just opened: the animation starts
-			g_animating = true;
-			g_animStart = Clock::now();
+		V().last = a_state;
+		if (!V().visible) {  // it has just opened: the animation starts
+			V().animating = true;
+			V().animStart = Clock::now();
 			BuildTris(kWidth, PanelHeight(a_state));
-			Layer().SetPosition(kX, kY);
-			Tris().SetPosition(kX, kY);
+			ListLayer().SetPosition(V().x, V().y);
+			TriLayer().SetPosition(V().x, V().y);
 		}
-		if (g_animating) {
-			const double tp = std::chrono::duration<double>(Clock::now() - g_animStart).count() * kSpeed;
+		if (V().animating) {
+			const double tp = std::chrono::duration<double>(Clock::now() - V().animStart).count() * kSpeed;
 			if (tp < kEnd) {
 				DrawTris(tp);
 				Draw(a_state, tp);
-				g_drawn = a_state;
-				if (!g_visible) {
-					Layer().SetVisible(true);
-					Tris().SetVisible(true);
-					g_visible = true;
+				V().drawn = a_state;
+				if (!V().visible) {
+					ListLayer().SetVisible(true);
+					TriLayer().SetVisible(true);
+					V().visible = true;
 				}
 				return;
 			}
-			g_animating = false;  // over: the triangles go, the finished list stays
-			Tris().Clear();
-			Tris().SetVisible(false);
+			V().animating = false;  // over: the triangles go, the finished list stays
+			TriLayer().Clear();
+			TriLayer().SetVisible(false);
 			Draw(a_state, -1.0);
-			g_drawn = a_state;
+			V().drawn = a_state;
 			return;
 		}
-		if (!g_visible || !Same(a_state, g_drawn)) {
-			Layer().SetPosition(kX, kY);
+		if (!V().visible || !Same(a_state, V().drawn)) {
+			ListLayer().SetPosition(V().x, V().y);
 			Draw(a_state, -1.0);
-			g_drawn = a_state;
+			V().drawn = a_state;
 		}
-		if (!g_visible) {
-			Layer().SetVisible(true);
-			g_visible = true;
+		if (!V().visible) {
+			ListLayer().SetVisible(true);
+			V().visible = true;
 		}
+	}
+
+	void Update(Side a_side, const State& a_state)
+	{
+		InitViews();
+		g_side = a_side == Side::Left ? 0 : 1;
+		UpdateView(a_state);
 	}
 
 	// Called every UI frame (the plugin's own update runs at 25 Hz): keeps the opening animation smooth.
 	void Frame()
 	{
-		if (g_animating && g_visible) {
-			Update(g_last);
+		InitViews();
+		for (int i = 0; i < 2; ++i) {
+			g_side = i;
+			if (V().animating && V().visible) {
+				UpdateView(V().last);
+			}
 		}
 	}
 }
