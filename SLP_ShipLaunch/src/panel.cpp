@@ -13,7 +13,7 @@ namespace Panel
 		constexpr std::uint32_t kOrange = 0xFF7A1A;
 		constexpr std::uint32_t kAlert = 0xFF3A2A;
 		constexpr double        kX = 90.0;       // stage coordinates
-		constexpr double        kY = 390.0;
+		constexpr double        kY = 620.0;
 		constexpr double        kWidth = 330.0;
 		constexpr double        kRow = 24.0;
 		constexpr int           kShown = 9;       // rows visible at once

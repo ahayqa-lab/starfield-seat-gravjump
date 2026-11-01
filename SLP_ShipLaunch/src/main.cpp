@@ -100,6 +100,7 @@ namespace
 	using Clock = std::chrono::steady_clock;
 
 	std::atomic_bool      g_starMapOpen = false;
+	std::atomic_bool      g_courseCheckPending = false;  // a jump has arrived: the plotted course is checked against where the ship is
 	std::atomic_bool      g_seatJump = false;  // a jump started with the seat key is under way (it may go to a mission, or stop short of the course's end)
 	std::mutex            g_courseLock;
 	std::vector<RouteLeg> g_rememberedCourse;  // guarded by g_courseLock
@@ -369,9 +370,6 @@ namespace
 		}
 		std::scoped_lock lock{ g_courseLock };
 		g_recentCourses = std::move(courses);
-		if (g_rememberedCourse.empty() && !g_recentCourses.empty()) {
-			g_rememberedCourse = g_recentCourses.front();  // "travel along plotted course" works after a restart too
-		}
 		REX::INFO("Loaded {} recent destination(s)", g_recentCourses.size());
 	}
 
@@ -1390,6 +1388,39 @@ namespace
 		g_nearbyHome = home;
 	}
 
+	// When a plotted course is no longer wanted: after each arrival, from the ship's system (found like the neighbours: the system at distance 0)
+	//  - the ship is in the course's last system: the course is done;
+	//  - the ship is in some other system that is on the course: it is on its way, the rest of the course stays;
+	//  - anywhere else (a jump from the list, to a mission, to somewhere else on the map): the plan is dead.
+	// A mission jump counts like any other. Game thread, at the helm.
+	void CheckCourseAfterArrival(RE::TESObjectREFR* a_ship)
+	{
+		ScanNeighbours(a_ship);
+		std::uint32_t home = 0;
+		{
+			std::scoped_lock lock{ g_nearbyLock };
+			home = g_nearbyHome;
+		}
+		std::scoped_lock lock{ g_courseLock };
+		if (g_rememberedCourse.empty()) {
+			return;
+		}
+		if (!home) {
+			REX::INFO("Course: arrived, but the ship's system is unknown; the course is kept");
+			return;
+		}
+		const char* verdict = nullptr;
+		if (g_rememberedCourse.back().system == home) {
+			verdict = "the end of the course is reached";
+		} else if (std::none_of(g_rememberedCourse.begin(), g_rememberedCourse.end(), [home](const RouteLeg& leg) { return leg.system == home; })) {
+			verdict = "the ship went somewhere that is not on the course";
+		}
+		REX::INFO("Course: arrived in {} ({:08X}): {}", DestinationName(home), home, verdict ? std::format("course cleared, {}", verdict) : "on the course, kept");
+		if (verdict) {
+			g_rememberedCourse.clear();
+		}
+	}
+
 	// Logs which camera state the player has, whenever it changes (to find out what the free look in the pilot seat is).
 	void LogCameraState()
 	{
@@ -1593,6 +1624,9 @@ namespace
 				why = "a grav jump is in progress";  // the game's jump state values drop back to idle during the tunnel; its stage events are the reliable signal
 			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
 				LogCameraState();
+				if (g_courseCheckPending.exchange(false)) {
+					CheckCourseAfterArrival(ship);
+				}
 				UpdatePanel(ship, g_hudShare);
 				panelHandled = true;
 				static Clock::time_point s_scanned{};
@@ -1785,6 +1819,9 @@ namespace
 				g_jumpBusyUntil = (Clock::now() + busy).time_since_epoch().count();
 				if (a_event.state == kGravJumpArrived && a_event.ship.get() == g_gravDrivePowerRestore.ship) {
 					RestoreGravDrivePower();
+				}
+				if (a_event.state == kGravJumpArrived) {
+					g_courseCheckPending = true;  // checked on the game thread once the ship is back at the helm
 				}
 				if (a_event.state == kGravJumpArrived && !g_seatJump.exchange(false)) {
 					AddRecentCourse(GetRememberedCourse(), "arrived");  // the panel's recent destinations: only for a jump along the remembered course
