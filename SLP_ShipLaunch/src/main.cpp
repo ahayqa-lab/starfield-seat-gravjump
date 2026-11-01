@@ -1734,6 +1734,49 @@ namespace
 		REX::INFO("Marker survey ends");
 	}
 
+	// The star map keeps its data in UI data-model objects (NestedUIValue<StarMap::...>). With the map open on a planet, the objects of the marker-related types
+	// are found by their vtable pointers (one pass over the memory) and the first few of each type are written to the log.
+	void SurveyStarMapModels()
+	{
+		struct Kind
+		{
+			const char*   name;
+			std::size_t   vtable;
+		};
+		static const Kind kinds[] = {
+			{ "BodyPOIDef", 0x4C93788 }, { "BodyPOIMarkersDef", 0x4C93368 }, { "BodyPOIPos", 0x4C93578 }, { "MenuMarkerCoords", 0x4C97270 },
+			{ "StarMapMenuMarkerData", 0x4C96780 }, { "SurfaceMarkerStaticData", 0x4C99750 }, { "BodyInfoToUI", 0x4C4BF40 }, { "PlanetInfoToUI", 0x4C4C110 },
+			{ "StarMapOffscreenQuestMarkerData", 0x4C96990 }
+		};
+		const auto     began = Clock::now();
+		const auto     base = REL::Offset(0).address();
+		std::uint64_t  values[std::size(kinds)]{};
+		for (std::size_t i = 0; i < std::size(kinds); ++i) {
+			values[i] = base + kinds[i].vtable;
+		}
+		static std::uintptr_t hits[600];
+		static std::uint64_t  which[600];
+		const auto            n = FindAnyQwordInProcess(values, std::size(kinds), hits, which, 600);
+		REX::INFO("Star map survey: {} object(s) of the marker types found in {} s", n, std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - began).count());
+		for (std::size_t k = 0; k < std::size(kinds); ++k) {
+			int count = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				if (which[i] == values[k]) {
+					++count;
+				}
+			}
+			REX::INFO("Star map survey: {} x {}", count, kinds[k].name);
+			int shown = 0;
+			for (std::size_t i = 0; i < n && shown < 4; ++i) {
+				if (which[i] == values[k]) {
+					DumpAround(hits[i], 0, 0x120, kinds[k].name);
+					++shown;
+				}
+			}
+		}
+		REX::INFO("Star map survey ends");
+	}
+
 	void StartDevKeys()
 	{
 		bool        enabled = false;
@@ -1747,7 +1790,7 @@ namespace
 		if (!enabled) {
 			return;
 		}
-		REX::INFO("Dev keys are on: Caps Lock runs the marker survey (open the star map on a planet first); the landing events are logged");
+		REX::INFO("Dev keys are on: Caps Lock runs the star map survey (open the star map on a planet first); the landing event is logged");
 		g_devEvents = true;
 		std::thread([] {
 			bool was = false;
@@ -1755,7 +1798,7 @@ namespace
 				std::this_thread::sleep_for(std::chrono::milliseconds(60));
 				const bool down = IsKeyDown(0x14);  // VK_CAPITAL
 				if (down && !was) {
-					SurveyMarkerStrings();
+					SurveyStarMapModels();
 				}
 				was = down;
 			}
