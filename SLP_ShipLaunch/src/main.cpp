@@ -1687,32 +1687,16 @@ namespace
 		int         _lines{ 0 };
 	};
 
-	RawEventLogger<RE::StarMapMenu_SelectedLandingSite>       g_evSelected{ "StarMapMenu_SelectedLandingSite" };
-	RawEventLogger<RE::StarMapMenu_SelectedLandingSiteFailed> g_evSelectedFailed{ "StarMapMenu_SelectedLandingSiteFailed" };
-	RawEventLogger<RE::StarMapMenu_LandingInputInProgress>    g_evInProgress{ "StarMapMenu_LandingInputInProgress" };
-	RawEventLogger<RE::SurfaceMapMenu_MarkerClicked>          g_evClicked{ "SurfaceMapMenu_MarkerClicked" };
-	RawEventLogger<RE::SurfaceMapMenu_TryPlaceCustomMarker>   g_evPlaced{ "SurfaceMapMenu_TryPlaceCustomMarker" };
-	RawEventLogger<RE::ShipHud_LandingMarkerMap>              g_evHudMap{ "ShipHud_LandingMarkerMap" };
-	RawEventLogger<RE::MonocleMenu_SurfaceMap>                g_evMonocle{ "MonocleMenu_SurfaceMap" };
-	RawEventLogger<RE::Spaceship::LandingEvent>               g_evLanding{ "Spaceship_LandingEvent" };
+	// Only Spaceship::LandingEvent has an address in this library for game version 1.16.244. The other landing events (StarMapMenu_SelectedLandingSite,
+	// SurfaceMapMenu_MarkerClicked, ...) have GetEventSource IDs of 0 in the library, and the numbers written beside them are NOT their addresses: they lead
+	// to unrelated code. Registering them ends in the "Failed to find offset for Address Library ID" error box. Do not register them.
+	RawEventLogger<RE::Spaceship::LandingEvent> g_evLanding{ "Spaceship_LandingEvent" };
 
 	void RegisterLandingEventLoggers()
 	{
-		const auto add = [](auto* a_source, auto* a_sink, const char* a_name) {
-			if (a_source) {
-				a_source->RegisterSink(a_sink);
-			} else {
-				REX::WARN("Event source {} not found", a_name);
-			}
-		};
-		add(RE::StarMapMenu_SelectedLandingSite::GetEventSource(), &g_evSelected, "SelectedLandingSite");
-		add(RE::StarMapMenu_SelectedLandingSiteFailed::GetEventSource(), &g_evSelectedFailed, "SelectedLandingSiteFailed");
-		add(RE::StarMapMenu_LandingInputInProgress::GetEventSource(), &g_evInProgress, "LandingInputInProgress");
-		add(RE::SurfaceMapMenu_MarkerClicked::GetEventSource(), &g_evClicked, "MarkerClicked");
-		add(RE::SurfaceMapMenu_TryPlaceCustomMarker::GetEventSource(), &g_evPlaced, "TryPlaceCustomMarker");
-		add(RE::ShipHud_LandingMarkerMap::GetEventSource(), &g_evHudMap, "ShipHud_LandingMarkerMap");
-		add(RE::MonocleMenu_SurfaceMap::GetEventSource(), &g_evMonocle, "MonocleMenu_SurfaceMap");
-		add(RE::Spaceship::LandingEvent::GetEventSource(), &g_evLanding, "Spaceship::LandingEvent");
+		if (const auto source = RE::Spaceship::LandingEvent::GetEventSource()) {
+			source->RegisterSink(&g_evLanding);
+		}
 	}
 
 	void SurveyMarkerStrings()
