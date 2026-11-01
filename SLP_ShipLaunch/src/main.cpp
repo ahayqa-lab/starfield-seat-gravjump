@@ -1,4 +1,4 @@
-﻿// Ship Launch panel helper.
+// Ship Launch panel helper.
 // The star map keeps its plotted course only while it is open, so this plugin remembers the course
 // (every leg of it) whenever the player uses the map. The launch panel then asks for travel through the
 // SLP_AutoExecuteRoute global:
@@ -990,19 +990,27 @@ namespace
 	// --- Jumping to a neighbouring system from the list ---
 	std::atomic<std::uint32_t> g_selectedSystem{ 0 };  // the star picked in the nearby list while it is open (0: none)
 
-	// The route builder needs a planet to go to, so a system is reached through one of its planets: the first one found. The planets are tried a few
-	// per call (every one the builder reaches also tells which system it belongs to), so no single call costs much.
-	std::uint32_t PlanetOfSystem(std::uint32_t a_star, bool a_unlimited = false)
+	// The route builder needs a planet to go to, so a system is reached through one of its planets (the first one). Which system a planet belongs to is
+	// a table lookup in the game's galaxy data (the function the route builder itself starts with: 231F9B0(out, id) writes the system's ID to out[0]; 0 for an
+	// ID that is not a planet), so the whole list of planets is matched to systems once, in well under a millisecond per hundred planets, with no route plotting.
+	constexpr std::size_t kSystemOfPlanet = 0x231F9B0;
+
+	std::uint32_t SystemOfPlanet(std::uint32_t a_planet)
 	{
-		static std::map<std::uint32_t, std::uint32_t> found;
-		static std::vector<std::uint32_t>             planets;
+		static REL::Relocation<void* (*)(std::int32_t*, std::uint32_t, void*, void*)> systemOf{ REL::Offset(kSystemOfPlanet) };
+		std::int32_t out[8]{};
+		systemOf(out, a_planet, nullptr, nullptr);
+		return static_cast<std::uint32_t>(out[0]);
+	}
+
+	std::map<std::uint32_t, std::uint32_t>& GetPlanetOfSystem()  // star -> its first planet (lowest ID)
+	{
+		static std::map<std::uint32_t, std::uint32_t> table;
 		static bool                                   built = false;
-		static std::size_t                            cursor = 0;
-		if (const auto it = found.find(a_star); it != found.end()) {
-			return it->second;
-		}
 		if (!built) {
 			built = true;
+			const auto began = Clock::now();
+			std::vector<std::uint32_t> planets;
 			for (const auto& entry : g_names) {
 				const auto form = RE::TESForm::LookupByID(entry.first);
 				if (form && form->GetFormType() == RE::FormType::kPNDT) {
@@ -1010,49 +1018,33 @@ namespace
 				}
 			}
 			std::sort(planets.begin(), planets.end());
-			REX::INFO("Nearby list: {} planets and moons known", planets.size());
-		}
-		// Planets are named after their star ("Tau Ceti I", "Wolf II"): those are tried first, which finds the planet in a plot or two. Only a
-		// system whose planets are named otherwise (Sol: Mercury, Venus ...) falls back to trying every planet in turn.
-		static std::set<std::uint32_t> prefixTried;
-		if (prefixTried.insert(a_star).second) {
-			const auto prefix = DestinationName(a_star) + " ";
-			for (const auto id : planets) {
-				const auto it = g_names.find(id);
-				if (it == g_names.end() || it->second.rfind(prefix, 0) != 0) {
-					continue;
-				}
-				int        result = -1;
-				const auto legs = PlotRouteTo(id, result);
-				if (!legs.empty()) {
-					found.try_emplace(legs.back().system, id);
-					if (found.contains(a_star)) {
-						break;
+			const bool ok = RunGuarded(
+				[](void* a_planets) {
+					for (const auto id : *static_cast<std::vector<std::uint32_t>*>(a_planets)) {
+						if (const auto star = SystemOfPlanet(id)) {
+							table.try_emplace(star, id);
+						}
 					}
-				}
-			}
-			if (const auto it = found.find(a_star); it != found.end()) {
-				REX::INFO("Nearby list: {} is reached through {} ({:08X}), by its name", DestinationName(a_star), DestinationName(it->second), it->second);
-				return it->second;
-			}
+				},
+				&planets, "planet to system lookup");
+			REX::INFO("Nearby list: {} planets and moons, {} systems matched to a planet in {} us{}", planets.size(), table.size(),
+				std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count(), ok ? "" : " (FAULT, lookup abandoned)");
 		}
-		const auto began = Clock::now();
-		while (cursor < planets.size() && (a_unlimited || Clock::now() - began < std::chrono::microseconds(1500))) {  // a time budget (one route plot can take 20 ms), except when the jump is being started
-			int        result = -1;
-			const auto legs = PlotRouteTo(planets[cursor], result);
-			if (!legs.empty()) {
-				found.try_emplace(legs.back().system, planets[cursor]);
-			}
-			++cursor;
-			if (found.contains(a_star)) {
-				break;
-			}
+		return table;
+	}
+
+	std::uint32_t PlanetOfSystem(std::uint32_t a_star)
+	{
+		const auto& table = GetPlanetOfSystem();
+		const auto  it = table.find(a_star);
+		if (it == table.end()) {
+			return 0;
 		}
-		if (const auto it = found.find(a_star); it != found.end()) {
+		static std::set<std::uint32_t> logged;
+		if (logged.insert(a_star).second) {
 			REX::INFO("Nearby list: {} is reached through {} ({:08X})", DestinationName(a_star), DestinationName(it->second), it->second);
-			return it->second;
 		}
-		return 0;
+		return it->second;
 	}
 
 	struct JumpTarget
@@ -1081,7 +1073,7 @@ namespace
 				why("the list is open");  // the list is only a display: the route to the picked system is worked out when the jump starts
 				return std::nullopt;
 			}
-			const auto planet = PlanetOfSystem(system, true);
+			const auto planet = PlanetOfSystem(system);
 			if (!planet) {
 				why("looking for a planet to go to in the picked system");
 				return std::nullopt;
@@ -1342,8 +1334,8 @@ namespace
 		int           result;    // 0 reachable now, 1 not enough fuel, 3 other
 	};
 	std::mutex             g_nearbyLock;
-	std::vector<Neighbour> g_nearby;           // sorted by distance
 	std::uint32_t          g_nearbyHome{ 0 };  // the ship's own system
+	std::vector<Neighbour> g_nearby;           // sorted by distance
 
 	void ScanNeighbours(RE::TESObjectREFR* a_ship)
 	{
@@ -1518,7 +1510,7 @@ namespace
 			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
 			g_panelSelected = list.empty() ? 0 : list[index].system;
 			if (g_panelSelected) {
-				PlanetOfSystem(g_panelSelected);  // finds the planet ahead of time (cheap by name; otherwise a little per tick), so starting the jump does no searching
+				PlanetOfSystem(g_panelSelected);  // the picked system first
 			}
 			for (const auto& n : list) {
 				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1 });
