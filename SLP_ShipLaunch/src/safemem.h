@@ -10,3 +10,6 @@ bool SafeRead(std::uintptr_t a_address, T& a_out)
 {
 	return SafeRead(a_address, &a_out, sizeof(T));
 }
+
+// Finds every 8-byte aligned occurrence of a value in the process's committed, readable, non-image memory (a survey tool: run it on a background thread).
+std::size_t FindQwordInProcess(std::uint64_t a_value, std::uintptr_t* a_out, std::size_t a_max);

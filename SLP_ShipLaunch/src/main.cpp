@@ -1561,6 +1561,48 @@ namespace
 		REX::INFO("Quest survey ends: {} quest(s) with star map targets, {} place(s)", quests, places);
 	}
 
+	// --- Landing sites of the planet in orbit (read-only survey, to the log) ---
+	// The planet manager has a module "BGSPlanet::LandingMarkers" (vtable RVA 4B3DCB0): an object with a list of form IDs (count u32 at +0x40,
+	// capacity u32 at +0x44, pointer to the u32 array at +0x48). The object is found by its vtable pointer in memory; the list is written to the log
+	// with what each ID is, to compare with the landing options the game offers.
+	constexpr std::size_t kLandingMarkersVtable = 0x4B3DCB0;
+
+	void SurveyLandingMarkers()
+	{
+		const auto     base = REL::Offset(0).address();
+		std::uintptr_t hits[64]{};
+		const auto     n = FindQwordInProcess(base + kLandingMarkersVtable, hits, 64);
+		REX::INFO("Landing survey: {} landing-markers object(s) found in memory", n);
+		for (std::size_t h = 0; h < n; ++h) {
+			std::uint32_t  count = 0, capacity = 0;
+			std::uintptr_t array = 0;
+			SafeRead(hits[h] + 0x40, count);
+			SafeRead(hits[h] + 0x44, capacity);
+			SafeRead(hits[h] + 0x48, array);
+			REX::INFO("Landing survey: object at {:X}: count {} capacity {} array {:X}", hits[h], count, capacity, array);
+			if (!array || count > 4096) {
+				continue;
+			}
+			for (std::uint32_t i = 0; i < count && i < 64; ++i) {
+				std::uint32_t id = 0;
+				if (!SafeRead(array + 4 * i, id)) {
+					break;
+				}
+				const auto form = RE::TESForm::LookupByID(id);
+				std::string detail = "(no form)";
+				if (form) {
+					detail = std::format("type {} \"{}\" editor id {}", static_cast<int>(form->GetFormType()), DestinationName(id), form->GetFormEditorID() ? form->GetFormEditorID() : "-");
+					if (const auto ref = form->As<RE::TESObjectREFR>()) {
+						const auto p = ref->GetPosition();
+						detail += std::format(" ref at ({:.1f} {:.1f} {:.1f})", p.x, p.y, p.z);
+					}
+				}
+				REX::INFO("Landing survey:   [{}] {:08X} {}", i, id, detail);
+			}
+		}
+		REX::INFO("Landing survey ends");
+	}
+
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
 	bool              g_panelOpen = false;  // game thread only
 	bool              g_headRestSet = false;
@@ -1613,6 +1655,7 @@ namespace
 			if (!s_surveyed) {
 				s_surveyed = true;
 				RunGuarded([](void*) { SurveyQuestTargets(); }, nullptr, "quest survey");
+				std::thread([] { SurveyLandingMarkers(); }).detach();  // a whole-memory scan: not on the game thread
 			}
 		} else if (g_panelOpen && left < kCloseDegrees) {
 			g_panelOpen = false;
