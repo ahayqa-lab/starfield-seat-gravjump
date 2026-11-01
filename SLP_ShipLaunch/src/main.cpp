@@ -1446,28 +1446,23 @@ namespace
 
 	// How far the head is turned in the pilot seat (free look), in degrees from the ship's nose (negative: left). The camera never changes state in
 	// free look; its rotation against the ship's is what changes. Measured in play: the camera's X axis points where it looks.
-	bool GetHeadYaw(RE::TESObjectREFR* a_ship, float& a_yaw)
+	bool GetHeadYaw(RE::TESObjectREFR*, float& a_yaw)
 	{
-		const auto      camera = RE::PlayerCamera::GetSingleton();
-		RE::NiAVObject* shipRoot = nullptr;
-		{
-			auto data = a_ship->loadedData.LockRead();
-			shipRoot = *data ? (*data)->data3D.get() : nullptr;
-		}
-		if (!camera || !camera->cameraRoot || !shipRoot) {
+		// The camera's own rotation (relative to its parent node, the cockpit) is what the free look changes: it follows the head one for one and does not
+		// depend on the ship. The angle against the ship's root node was tried first, but that node is not rigidly tied to the cockpit camera: the angle
+		// drifted whenever the ship turned, and the list popped up by itself.
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera || !camera->cameraRoot) {
 			return false;
 		}
-		const auto look = shipRoot->world.rotate.Transpose() * (camera->cameraRoot->world.rotate * RE::NiPoint3{ 1, 0, 0 });
+		const auto look = camera->cameraRoot->local.rotate * RE::NiPoint3{ 1, 0, 0 };
 		a_yaw = std::atan2(look.x, look.y) * 57.29578f;
-		const auto localLook = camera->cameraRoot->local.rotate * RE::NiPoint3{ 1, 0, 0 };
-		const float localYaw = std::atan2(localLook.x, localLook.y) * 57.29578f;
 		static float s_last = 1000.0f;
 		static int   s_lines = 0;
 		if (std::fabs(a_yaw - s_last) > 10.0f && s_lines < 60) {  // a bounded trace for checking the numbers
 			++s_lines;
 			s_last = a_yaw;
-			REX::INFO("Head yaw {:.0f} degrees from the ship's nose (the camera's own rotation: {:.0f}; parent is the ship: {})", a_yaw, localYaw,
-				camera->cameraRoot->parent == shipRoot ? "yes" : "no");
+			REX::INFO("Head yaw {:.0f} degrees (the camera's rotation in the cockpit)", a_yaw);
 		}
 		return true;
 	}
