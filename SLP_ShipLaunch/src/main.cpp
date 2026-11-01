@@ -1257,19 +1257,27 @@ namespace
 
 	void ScanNeighbours(RE::TESObjectREFR* a_ship)
 	{
-		const auto handler = RE::TESDataHandler::GetSingleton();
-		if (!handler) {
-			return;
+		// the stars among the known names (the game keeps them in the galaxy, not in the data handler's form lists)
+		static std::vector<std::uint32_t> s_stars;
+		if (s_stars.empty()) {
+			for (const auto& entry : g_names) {
+				const auto form = RE::TESForm::LookupByID(entry.first);
+				if (form && form->GetFormType() == RE::FormType::kSTDT) {
+					s_stars.push_back(entry.first);
+				}
+			}
+			REX::INFO("Neighbours: {} star systems found among {} names", s_stars.size(), g_names.size());
+			if (s_stars.empty()) {
+				s_stars.push_back(0);  // do not search again
+			}
 		}
-		const auto&            stars = handler->formArrays[std::to_underlying(RE::FormType::kSTDT)].formArray;
 		std::vector<Neighbour> found;
 		std::uint32_t          home = 0;
 		int                    checked = 0;
-		for (const auto& star : stars) {
-			if (!star) {
+		for (const auto id : s_stars) {
+			if (!id) {
 				continue;
 			}
-			const auto    id = star->GetFormID();
 			JumpCheckInfo info{};
 			const int     result = CheckLegs(a_ship, { RouteLeg{ id, id } }, info);
 			++checked;
