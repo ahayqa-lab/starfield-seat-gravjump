@@ -3201,6 +3201,46 @@ namespace
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
 			}).detach();
+		} else if (a_config.scenario == "sinks") {
+			// Which event listeners does the open star map implement? For each, the listener's address and its ProcessEvent function (vtable slot 1) are reported.
+			Report("sinks: asking for the star map");
+			RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow);
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(9));
+				OnGameThread<bool>([] {
+					const auto menu = GetStarMap();
+					if (!menu) {
+						Report("sinks: the star map is not open");
+						return false;
+					}
+					static REL::Relocation<void*> menuType{ RE::RTTI::IMenu };
+					const auto                    moduleBase = REL::Offset(0).address();
+#define SLP_SINK(NAME)                                                                                                                                      	{                                                                                                                                                       		static REL::Relocation<void*> type{ RE::RTTI::NAME };                                                                                               		const auto                    sink = RE::RTDynamicCast(menu, 0, menuType.get(), type.get(), false);                                                 		std::uintptr_t                vtable = 0, process = 0;                                                                                              		if (sink) {                                                                                                                                         			SafeRead(reinterpret_cast<std::uintptr_t>(sink), vtable);                                                                                       			SafeRead(vtable + 8, process);                                                                                                                  		}                                                                                                                                                   		Report(std::format("sinks: {} -> {} (menu + {:X}; vtable rva {:X}; ProcessEvent rva {:X})", #NAME, sink ? "YES" : "no",                            			sink ? reinterpret_cast<std::uintptr_t>(sink) - reinterpret_cast<std::uintptr_t>(menu) : 0, vtable ? vtable - moduleBase : 0, process ? process - moduleBase : 0)); 	}
+					SLP_SINK(BSTEventSink_StarMapMenu_ExecuteRoute_)
+					SLP_SINK(BSTEventSink_StarMapMenu_SelectedLandingSite_)
+					SLP_SINK(BSTEventSink_StarMapMenu_SelectedLandingSiteFailed_)
+					SLP_SINK(BSTEventSink_StarMapMenu_LandingInputInProgress_)
+					SLP_SINK(BSTEventSink_StarMapMenu_ScanPlanet_)
+					SLP_SINK(BSTEventSink_StarMapMenu_Galaxy_FocusSystem_)
+					SLP_SINK(BSTEventSink_StarMapMenu_MarkerGroupEntryClicked_)
+					SLP_SINK(BSTEventSink_StarMapMenu_OnOutpostEntrySelected_)
+					SLP_SINK(BSTEventSink_StarMapMenu_OnHintButtonClicked_)
+					SLP_SINK(BSTEventSink_StarMapMenu_QuickSelectChange_)
+					SLP_SINK(BSTEventSink_StarMapMenu_OnCancel_)
+					SLP_SINK(BSTEventSink_StarMapMenu_OnExitStarMap_)
+					SLP_SINK(BSTEventSink_StarMapMenu_ReadyToClose_)
+					SLP_SINK(BSTEventSink_SurfaceMapMenu_MarkerClicked_)
+					SLP_SINK(BSTEventSink_SurfaceMapMenu_TryPlaceCustomMarker_)
+#undef SLP_SINK
+					return true;
+				});
+				OnGameThread<bool>([] {
+					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide);
+					return true;
+				});
+				std::this_thread::sleep_for(std::chrono::seconds(3));
+				Report("sinks: done");
+			}).detach();
 		} else if (a_config.scenario == "objsurvey") {
 			std::thread([] { SurveyPersistentObjects(); }).detach();
 		} else if (a_config.scenario == "prompt") {
