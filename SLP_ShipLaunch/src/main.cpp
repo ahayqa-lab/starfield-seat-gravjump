@@ -1564,12 +1564,55 @@ namespace
 		g_anchor.local = local;
 	}
 
+	// The scene camera. The library's Main::WorldRoot ID is 0 for this game version (a call through it ends in the "Address Library ID" error box), so the
+	// camera is found the way the cover mod does it: under the player camera's root node (in the node itself, or in the arrays it points to), by the
+	// camera's type signature (vtable). Found once, then re-checked cheaply each call.
+	RE::NiCamera* GetSceneCamera()
+	{
+		static const std::uintptr_t cameraVtable = REL::Relocation<std::uintptr_t>{ RE::VTABLE::NiCamera[0] }.address();
+		static std::uintptr_t       cached = 0;
+		const auto                  readable = [](std::uintptr_t p, std::size_t n) { return p > 0x10000 && (p & 7) == 0 && [&] { std::uint8_t probe = 0; return SafeRead(p, probe) && SafeRead(p + n - 1, probe); }(); };
+		const auto                  isCamera = [&](std::uintptr_t p) { return readable(p, 8) && *reinterpret_cast<const std::uintptr_t*>(p) == cameraVtable; };
+		if (cached && isCamera(cached)) {
+			return reinterpret_cast<RE::NiCamera*>(cached);
+		}
+		cached = 0;
+		const auto playerCamera = RE::PlayerCamera::GetSingleton();
+		const auto root = playerCamera ? reinterpret_cast<std::uintptr_t>(playerCamera->cameraRoot.get()) : 0;
+		if (!readable(root, 0x200)) {
+			return nullptr;
+		}
+		for (std::size_t off = 0; off < 0x200; off += 8) {
+			const auto q = *reinterpret_cast<const std::uintptr_t*>(root + off);
+			if (isCamera(q)) {
+				cached = q;
+				return reinterpret_cast<RE::NiCamera*>(q);
+			}
+			if (readable(q, 64)) {
+				for (std::size_t i = 0; i < 8; ++i) {
+					const auto e = *reinterpret_cast<const std::uintptr_t*>(q + 8 * i);
+					if (isCamera(e)) {
+						cached = e;
+						REX::INFO("Scene camera found under the player camera's root (+0x{:X}, element {})", off, i);
+						return reinterpret_cast<RE::NiCamera*>(e);
+					}
+				}
+			}
+		}
+		static bool s_said = false;
+		if (!s_said) {
+			s_said = true;
+			REX::WARN("Scene camera not found under the player camera's root");
+		}
+		return nullptr;
+	}
+
 	// UI thread: where the anchor is on the screen now (HUD stage coordinates, 1920 x 1080).
 	bool AnchorOnScreen(const RE::NiPoint3& a_local, double& a_x, double& a_y)
 	{
 		const auto player = RE::PlayerCharacter::GetSingleton();
 		const auto ship = player ? player->GetSpaceship(true) : nullptr;
-		const auto camera = RE::Main::GetWorldRootCamera();
+		const auto camera = GetSceneCamera();
 		if (!ship || !camera) {
 			return false;
 		}
