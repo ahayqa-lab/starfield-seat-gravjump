@@ -1472,6 +1472,55 @@ namespace
 		return true;
 	}
 
+	// Finding an anchor for the projection beam: a point on the cockpit that the beam can start from. The ship's 3D tree is written to the log (once):
+	// each node's name, its position in the ship's frame, and where it is on the screen right now (0..1, top left origin; "-" when it is behind the camera).
+	struct NodeDump
+	{
+		RE::NiAVObject* root;
+		RE::NiCamera*   camera;
+		int             lines;
+	};
+
+	void DumpNodeTree(RE::NiAVObject* a_node, NodeDump& a_dump, int a_depth)
+	{
+		if (!a_node || a_depth > 9 || a_dump.lines > 700) {
+			return;
+		}
+		++a_dump.lines;
+		const auto  inverse = a_dump.root->world.rotate.Transpose();
+		const auto  local = inverse * (a_node->world.translate - a_dump.root->world.translate);
+		std::string onScreen = "-";
+		if (a_dump.camera) {
+			const auto screen = a_dump.camera->WorldToScreenNormalized(a_node->world.translate);
+			if (screen.z > 0.0f && screen.x > -0.5f && screen.x < 1.5f && screen.y > -0.5f && screen.y < 1.5f) {
+				onScreen = std::format("{:.2f},{:.2f}", screen.x, screen.y);
+			}
+		}
+		const char* name = a_node->name.c_str();
+		REX::INFO("Node {:{}}{} local ({:.3f} {:.3f} {:.3f}) screen {}", "", a_depth * 2, name && *name ? name : "(unnamed)", local.x, local.y, local.z, onScreen);
+		if (const auto node = a_node->GetAsNiNode()) {
+			for (const auto& child : node->children) {
+				DumpNodeTree(child.get(), a_dump, a_depth + 1);
+			}
+		}
+	}
+
+	void DumpShipNodes(RE::TESObjectREFR* a_ship)
+	{
+		RE::NiAVObject* shipRoot = nullptr;
+		{
+			auto data = a_ship->loadedData.LockRead();
+			shipRoot = *data ? (*data)->data3D.get() : nullptr;
+		}
+		if (!shipRoot) {
+			return;
+		}
+		NodeDump dump{ shipRoot, RE::Main::GetWorldRootCamera().get(), 0 };
+		REX::INFO("Node dump of the ship's 3D tree begins (the camera looks {} now)", "where the head is turned");
+		RunGuarded([](void* a_dump) { auto& d = *static_cast<NodeDump*>(a_dump); DumpNodeTree(d.root, d, 0); }, &dump, "node dump");
+		REX::INFO("Node dump ends ({} nodes)", dump.lines);
+	}
+
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
 	bool              g_panelOpen = false;  // game thread only
 	bool              g_headRestSet = false;
@@ -1524,6 +1573,13 @@ namespace
 			g_panelOpen = false;
 		}
 		SeatInput::Listen(g_panelOpen);
+		static int               s_dumps = 0;
+		static Clock::time_point s_dumpAt{};
+		if (g_panelOpen && left > 45.0f && s_dumps < 2 && now - s_dumpAt > std::chrono::seconds(15)) {  // twice per session, from different head positions
+			++s_dumps;
+			s_dumpAt = now;
+			DumpShipNodes(a_ship);
+		}
 		Panel::State state;
 		if (g_panelOpen) {
 			std::vector<Neighbour> list;
