@@ -23,8 +23,68 @@ namespace Panel
 			static auto* layer = new HudUi::Layer;  // never destroyed at exit (see prompt.cpp)
 			return *layer;
 		}
+		HudUi::Layer& Beam()
+		{
+			static auto* layer = new HudUi::Layer;
+			return *layer;
+		}
 		State g_drawn;
 		bool  g_visible = false;
+		bool  g_beamVisible = false;
+
+		double PanelHeight(const State& a_state)
+		{
+			const int count = static_cast<int>(a_state.rows.size());
+			const int first = std::clamp(a_state.selected - kShown / 2, 0, std::max(0, count - kShown));
+			const int last = std::min(count, first + kShown);
+			return 56.0 + kRow * (last - first) + 44.0;
+		}
+
+		// convex hull (monotone chain) of a few points
+		HudUi::Poly Hull(HudUi::Poly a_points)
+		{
+			std::sort(a_points.begin(), a_points.end(), [](const HudUi::Point& a, const HudUi::Point& b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+			const auto cross = [](const HudUi::Point& o, const HudUi::Point& a, const HudUi::Point& b) { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x); };
+			HudUi::Poly hull(a_points.size() * 2);
+			std::size_t k = 0;
+			for (std::size_t i = 0; i < a_points.size(); ++i) {
+				while (k >= 2 && cross(hull[k - 2], hull[k - 1], a_points[i]) <= 0) {
+					--k;
+				}
+				hull[k++] = a_points[i];
+			}
+			for (std::size_t i = a_points.size() - 1, t = k + 1; i > 0; --i) {
+				while (k >= t && cross(hull[k - 2], hull[k - 1], a_points[i - 1]) <= 0) {
+					--k;
+				}
+				hull[k++] = a_points[i - 1];
+			}
+			hull.resize(k - 1);
+			return hull;
+		}
+
+		// The projection: a translucent wedge from the source point to the panel, edges drawn a little stronger.
+		void DrawBeam(const State& a_state)
+		{
+			Beam().Clear();
+			const double      h = PanelHeight(a_state);
+			const HudUi::Point apex{ a_state.beamX, a_state.beamY };
+			const auto hull = Hull({ { kX, kY }, { kX + kWidth, kY }, { kX + kWidth, kY + h }, { kX, kY + h }, apex });
+			Beam().FillPolygon(kOrange, 0.14, hull);
+			for (std::size_t i = 0; i < hull.size(); ++i) {
+				if (hull[i].x == apex.x && hull[i].y == apex.y) {
+					const auto& before = hull[(i + hull.size() - 1) % hull.size()];
+					const auto& after = hull[(i + 1) % hull.size()];
+					Beam().StrokePolygon(1.2, kOrange, 0.5, { apex, before }, false);
+					Beam().StrokePolygon(1.2, kOrange, 0.5, { apex, after }, false);
+				}
+			}
+			if (a_state.marker) {
+				Beam().StrokePolygon(1.6, kOrange, 0.95, { { apex.x - 12, apex.y }, { apex.x + 12, apex.y } }, false);
+				Beam().StrokePolygon(1.6, kOrange, 0.95, { { apex.x, apex.y - 12 }, { apex.x, apex.y + 12 } }, false);
+				Beam().StrokePolygon(1.6, kOrange, 0.95, HudUi::Circle(apex.x, apex.y, 6), true);
+			}
+		}
 
 		bool Same(const State& a, const State& b)
 		{
@@ -80,6 +140,8 @@ namespace Panel
 
 	void Forget()
 	{
+		Beam().Forget();
+		g_beamVisible = false;
 		Layer().Forget();
 		g_visible = false;
 		g_drawn = {};
@@ -93,14 +155,33 @@ namespace Panel
 		} frameEnd;
 
 		if (!a_state.open || a_state.rows.empty() || !HudUi::Attach()) {
-			if (g_visible && HudUi::Attached() && Layer().Valid()) {
-				Layer().SetVisible(false);
+			if (HudUi::Attached()) {
+				if (g_visible && Layer().Valid()) {
+					Layer().SetVisible(false);
+				}
+				if (g_beamVisible && Beam().Valid()) {
+					Beam().SetVisible(false);
+				}
 			}
 			g_visible = false;
+			g_beamVisible = false;
+			return;
+		}
+		if (!Beam().Valid() && !Beam().Create("SLP_UI_Beam")) {  // created first, so it lies under the list
 			return;
 		}
 		if (!Layer().Valid() && !Layer().Create("SLP_UI_Nearby")) {
 			return;
+		}
+		if (a_state.beam) {
+			DrawBeam(a_state);  // the source moves with the head: redrawn every frame (a few calls)
+			if (!g_beamVisible) {
+				Beam().SetVisible(true);
+				g_beamVisible = true;
+			}
+		} else if (g_beamVisible) {
+			Beam().SetVisible(false);
+			g_beamVisible = false;
 		}
 		if (!g_visible || !Same(a_state, g_drawn)) {
 			Layer().SetPosition(kX, kY);

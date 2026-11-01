@@ -1472,53 +1472,120 @@ namespace
 		return true;
 	}
 
-	// Finding an anchor for the projection beam: a point on the cockpit that the beam can start from. The ship's 3D tree is written to the log (once):
-	// each node's name, its position in the ship's frame, and where it is on the screen right now (0..1, top left origin; "-" when it is behind the camera).
-	struct NodeDump
+	// --- The projection beam's source ---
+	// A fixed point in the ship, chosen once per sit-down from the resting view: Distance in front of the head along the look direction, tilted Down
+	// degrees below it and Side degrees to the right of it. It is stored in the ship's frame, so it stays put in the cockpit as the head turns, and it needs
+	// nothing from the ship's 3D tree (every cockpit is different). [Projector] in the ini.
+	struct ProjectorConfig
 	{
-		RE::NiAVObject* root;
-		RE::NiCamera*   camera;
-		int             lines;
+		float distance{ 0.5f };
+		float down{ 30.0f };
+		float side{ 20.0f };
+		bool  marker{ true };
 	};
 
-	void DumpNodeTree(RE::NiAVObject* a_node, NodeDump& a_dump, int a_depth)
+	ProjectorConfig LoadProjectorConfig()
 	{
-		if (!a_node || a_depth > 9 || a_dump.lines > 700) {
-			return;
-		}
-		++a_dump.lines;
-		const auto  inverse = a_dump.root->world.rotate.Transpose();
-		const auto  local = inverse * (a_node->world.translate - a_dump.root->world.translate);
-		std::string onScreen = "-";
-		if (a_dump.camera) {
-			const auto screen = a_dump.camera->WorldToScreenNormalized(a_node->world.translate);
-			if (screen.z > 0.0f && screen.x > -0.5f && screen.x < 1.5f && screen.y > -0.5f && screen.y < 1.5f) {
-				onScreen = std::format("{:.2f},{:.2f}", screen.x, screen.y);
+		ProjectorConfig config;
+		std::ifstream   in(R"(Data\SFSE\Plugins\SLP_ShipLaunch.ini)");
+		bool            inSection = false;
+		for (std::string line; std::getline(in, line);) {
+			line = line.substr(0, line.find(';'));
+			while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+				line.pop_back();
 			}
-		}
-		const char* name = a_node->name.c_str();
-		REX::INFO("Node {:{}}{} local ({:.3f} {:.3f} {:.3f}) screen {}", "", a_depth * 2, name && *name ? name : "(unnamed)", local.x, local.y, local.z, onScreen);
-		if (const auto node = a_node->GetAsNiNode()) {
-			for (const auto& child : node->children) {
-				DumpNodeTree(child.get(), a_dump, a_depth + 1);
+			if (line.empty()) {
+				continue;
 			}
+			if (line[0] == '[') {
+				inSection = line.starts_with("[Projector]");
+				continue;
+			}
+			const auto eq = line.find('=');
+			if (!inSection || eq == std::string::npos) {
+				continue;
+			}
+			const auto key = line.substr(0, eq);
+			const auto value = line.substr(eq + 1);
+			try {
+				if (key == "Distance") {
+					config.distance = std::stof(value);
+				} else if (key == "DownDegrees") {
+					config.down = std::stof(value);
+				} else if (key == "SideDegrees") {
+					config.side = std::stof(value);
+				} else if (key == "ShowMarker") {
+					config.marker = std::stoi(value) != 0;
+				}
+			} catch (const std::exception&) {}
 		}
+		return config;
 	}
 
-	void DumpShipNodes(RE::TESObjectREFR* a_ship)
+	struct Anchor
 	{
-		RE::NiAVObject* shipRoot = nullptr;
-		{
-			auto data = a_ship->loadedData.LockRead();
-			shipRoot = *data ? (*data)->data3D.get() : nullptr;
-		}
-		if (!shipRoot) {
+		bool         set{ false };
+		RE::NiPoint3 local{};  // in the ship's frame
+	};
+	Anchor g_anchor;  // protected by g_hudShare
+
+	RE::NiAVObject* GetShipRoot(RE::TESObjectREFR* a_ship)
+	{
+		auto data = a_ship->loadedData.LockRead();
+		return *data ? (*data)->data3D.get() : nullptr;
+	}
+
+	void ComputeAnchor(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
+	{
+		static const auto config = LoadProjectorConfig();
+		const auto        camera = RE::PlayerCamera::GetSingleton();
+		const auto        shipRoot = GetShipRoot(a_ship);
+		if (!camera || !camera->cameraRoot || !shipRoot) {
 			return;
 		}
-		NodeDump dump{ shipRoot, RE::Main::GetWorldRootCamera().get(), 0 };
-		REX::INFO("Node dump of the ship's 3D tree begins (the camera looks {} now)", "where the head is turned");
-		RunGuarded([](void* a_dump) { auto& d = *static_cast<NodeDump*>(a_dump); DumpNodeTree(d.root, d, 0); }, &dump, "node dump");
-		REX::INFO("Node dump ends ({} nodes)", dump.lines);
+		const auto& cam = camera->cameraRoot->world;
+		const auto  forward = cam.rotate * RE::NiPoint3{ 1, 0, 0 };
+		const auto  left = cam.rotate * RE::NiPoint3{ 0, 1, 0 };
+		const auto  up = cam.rotate * RE::NiPoint3{ 0, 0, 1 };
+		const float down = config.down * 0.0174533f;
+		const float side = config.side * 0.0174533f;
+		const float cd = std::cos(down), sd = std::sin(down), cs = std::cos(side), ss = std::sin(side);
+		RE::NiPoint3 world{
+			cam.translate.x + config.distance * (cd * (cs * forward.x - ss * left.x) - sd * up.x),
+			cam.translate.y + config.distance * (cd * (cs * forward.y - ss * left.y) - sd * up.y),
+			cam.translate.z + config.distance * (cd * (cs * forward.z - ss * left.z) - sd * up.z)
+		};
+		const auto local = shipRoot->world.rotate.Transpose() * (world - shipRoot->world.translate);
+		const auto head = shipRoot->world.rotate.Transpose() * (cam.translate - shipRoot->world.translate);
+		REX::INFO("Projector anchor set: head at ({:.3f} {:.3f} {:.3f}) in the ship's frame, anchor at ({:.3f} {:.3f} {:.3f}) ({} units from the head, {} deg down, {} deg to the right)",
+			head.x, head.y, head.z, local.x, local.y, local.z, config.distance, config.down, config.side);
+		std::scoped_lock lock{ a_lock };
+		g_anchor.set = true;
+		g_anchor.local = local;
+	}
+
+	// UI thread: where the anchor is on the screen now (HUD stage coordinates, 1920 x 1080).
+	bool AnchorOnScreen(const RE::NiPoint3& a_local, double& a_x, double& a_y)
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetSpaceship(true) : nullptr;
+		const auto camera = RE::Main::GetWorldRootCamera();
+		if (!ship || !camera) {
+			return false;
+		}
+		const auto root = GetShipRoot(ship);
+		if (!root) {
+			return false;
+		}
+		const auto p = root->world.rotate * a_local;
+		const RE::NiPoint3 world{ root->world.translate.x + p.x, root->world.translate.y + p.y, root->world.translate.z + p.z };
+		const auto screen = camera->WorldToScreenNormalized(world);
+		if (screen.z <= 0.0f || screen.x < -0.6f || screen.x > 1.6f || screen.y < -0.6f || screen.y > 1.6f) {
+			return false;
+		}
+		a_x = screen.x * 1920.0;
+		a_y = screen.y * 1080.0;
+		return true;
 	}
 
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
@@ -1537,6 +1604,8 @@ namespace
 		const auto now = Clock::now();
 		if (now - g_headLastAtHelm > std::chrono::seconds(2)) {
 			g_headRestSet = false;  // just sat down: the first reading is the normal view
+			std::scoped_lock lock{ a_lock };
+			g_anchor.set = false;
 		}
 		g_headLastAtHelm = now;
 		float yaw = 0.0f;
@@ -1554,6 +1623,7 @@ namespace
 				g_headRestSet = true;
 				g_headRest = yaw;
 				REX::INFO("Head: normal view at {:.0f} degrees", yaw);
+				ComputeAnchor(a_ship, a_lock);
 			} else {
 				g_selectedSystem = 0;
 				std::scoped_lock lock{ a_lock };
@@ -1573,13 +1643,6 @@ namespace
 			g_panelOpen = false;
 		}
 		SeatInput::Listen(g_panelOpen);
-		static int               s_dumps = 0;
-		static Clock::time_point s_dumpAt{};
-		if (g_panelOpen && left > 45.0f && s_dumps < 2 && now - s_dumpAt > std::chrono::seconds(15)) {  // twice per session, from different head positions
-			++s_dumps;
-			s_dumpAt = now;
-			DumpShipNodes(a_ship);
-		}
 		Panel::State state;
 		if (g_panelOpen) {
 			std::vector<Neighbour> list;
@@ -1802,6 +1865,17 @@ namespace
 			panel = g_panelState;
 		}
 		panel.hold = state.hold;
+		if (panel.open) {
+			Anchor anchor;
+			{
+				std::scoped_lock lock{ g_hudShare };
+				anchor = g_anchor;
+			}
+			if (anchor.set) {
+				panel.beam = AnchorOnScreen(anchor.local, panel.beamX, panel.beamY);
+				panel.marker = LoadProjectorConfig().marker;
+			}
+		}
 		Panel::Update(panel);
 	}
 

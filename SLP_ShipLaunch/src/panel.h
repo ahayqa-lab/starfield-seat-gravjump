@@ -20,6 +20,10 @@ namespace Panel
 		std::string      note;  // what holding the key does / what is wrong
 		std::string      key{ "Y" };
 		float            hold{ 0.0f };  // 0..1 hold progress of the jump key
+		bool             beam{ false };    // the projection beam is drawn, from (beamX, beamY) in HUD stage coordinates
+		double           beamX{ 0 };
+		double           beamY{ 0 };
+		bool             marker{ true };   // a small mark on the beam's source (for placing it)
 	};
 
 	void Update(const State& a_state);  // creates / redraws / hides; cheap when nothing changed
