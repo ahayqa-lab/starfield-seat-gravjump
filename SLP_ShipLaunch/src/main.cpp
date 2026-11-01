@@ -1950,6 +1950,7 @@ namespace
 		double        lon{ 0 };
 		std::uint32_t type{ 0 };
 		std::uint32_t formId{ 0 };
+		std::uintptr_t element{ 0 };  // the UI element it was read from (only valid while the map is open)
 	};
 	std::mutex                g_markersLock;
 	std::vector<PlanetMarker> g_markers;                 // guarded by g_markersLock
@@ -1987,6 +1988,7 @@ namespace
 		if (a_out.name.empty()) {
 			return false;
 		}
+		a_out.element = a_element;
 		if (SafeRead(a_element + 0x78, suffix)) {
 			a_out.suffix = ReadEntryText(static_cast<std::uintptr_t>(suffix));
 		}
@@ -2116,6 +2118,26 @@ namespace
 				}
 				if (stable >= 1) {  // two reads in a row agree
 					break;
+				}
+			}
+			// DEV: which values inside each marker element are real game forms (the marker's reference? its location?)
+			if (g_devEvents.load()) {
+				for (const auto& m : best) {
+					for (std::size_t off = 0; off < 0x2E0; off += 4) {
+						std::uint32_t v = 0;
+						if (!SafeRead(m.element + off, v) || v < 0x1000 || v == 0xFFFFFFFF) {
+							continue;
+						}
+						if (const auto form = RE::TESForm::LookupByID(v)) {
+							std::string extra;
+							if (const auto ref = form->As<RE::TESObjectREFR>()) {
+								const auto position = ref->GetPosition();
+								extra = std::format(" a REFERENCE at ({:.0f} {:.0f} {:.0f})", position.x, position.y, position.z);
+							}
+							REX::INFO("Landing sites: {} element +{:X} = {:08X} is a form: type {} '{}'{}", m.name, off, v, static_cast<int>(form->GetFormType()),
+								form->GetFormEditorID() ? form->GetFormEditorID() : "", extra);
+						}
+					}
 				}
 			}
 			REX::INFO("Landing sites: {} marker(s) read in {} ms", best.size(), std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count());
@@ -3536,6 +3558,22 @@ namespace
 				Report(std::format("markers: fetch finished, {} marker(s):", g_markers.size()));
 				for (const auto& m : g_markers) {
 					Report(std::format("markers:   {}{} | quest: {} | lat {:.4f} lon {:.4f} | type {} | id {:08X}", m.name, m.suffix, m.quest, m.lat, m.lon, m.type, m.formId));
+				}
+				// what the marker ids are in the game's data (a reference? a location?)
+				for (const auto& m : g_markers) {
+					const auto what = OnGameThread<std::string>([id = m.formId] {
+						const auto form = RE::TESForm::LookupByID(id);
+						if (!form) {
+							return std::string("no such form");
+						}
+						std::string text = std::format("type {} editor id '{}' full name '{}'", static_cast<int>(form->GetFormType()), form->GetFormEditorID() ? form->GetFormEditorID() : "", DestinationName(id));
+						if (const auto ref = form->As<RE::TESObjectREFR>()) {
+							const auto p = ref->GetPosition();
+							text += std::format(" | a reference at ({:.1f} {:.1f} {:.1f}), base form {}", p.x, p.y, p.z, ref->GetBaseObject() ? ref->GetBaseObject()->GetFormEditorID() ? ref->GetBaseObject()->GetFormEditorID() : "(no id)" : "(none)");
+						}
+						return text;
+					}, std::chrono::seconds(5)).value_or("(game thread busy)");
+					Report(std::format("markers: id {:08X} ({}) -> {}", m.formId, m.name, what));
 				}
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("markers: afterwards the star map is {}", open ? "STILL OPEN" : "closed"));
