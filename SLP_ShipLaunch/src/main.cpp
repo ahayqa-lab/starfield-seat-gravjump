@@ -33,6 +33,7 @@
 #include "safemem.h"
 #include "seatinput.h"
 std::string WatchWrites(std::uintptr_t a_address, int a_milliseconds);  // watch.cpp (hardware write watchpoint)
+std::string WatchWritesMulti(const std::uintptr_t* a_addresses, int a_count, int a_milliseconds);  // watch.cpp (up to four 8-byte slots, with the writers' callers)
 
 namespace
 {
@@ -1778,6 +1779,33 @@ namespace
 		REX::INFO("Star map survey ends");
 	}
 
+	// Which code fills the map's marker definitions? The latitude slot (+0xB8) of up to four BodyPOIDef objects is watched for writes for a while; meanwhile the
+	// map is switched to another planet and back, so the game refreshes the markers. The writers and their callers go to the log.
+	void WatchMarkerFill()
+	{
+		const auto base = REL::Offset(0).address();
+		std::uint64_t vtable = base + 0x4C93788;  // NestedUIValue<StarMap::BodyPOIDef>
+		static std::uintptr_t found[64];
+		static std::uint64_t  which[64];
+		const auto            n = FindAnyQwordInProcess(&vtable, 1, found, which, 64);
+		std::uintptr_t        targets[4]{};
+		int                   count = 0;
+		for (std::size_t i = 0; i < n && count < 4; ++i) {
+			std::uintptr_t name = 0;
+			if (SafeRead(found[i] + 0x58, name) && name) {  // a filled marker (it has a name)
+				targets[count++] = found[i] + 0xB8;
+				REX::INFO("Watch: marker object {:X} (latitude slot {:X})", found[i], found[i] + 0xB8);
+			}
+		}
+		if (!count) {
+			REX::INFO("Watch: no filled marker objects found: open the star map on a planet first");
+			return;
+		}
+		REX::INFO("Watch armed on {} slot(s) for 90 s: switch the map to another planet and back now", count);
+		const auto report = WatchWritesMulti(targets, count, 90000);
+		REX::INFO("Watch result: {}", report);
+	}
+
 	void StartDevKeys()
 	{
 		bool        enabled = false;
@@ -1791,7 +1819,7 @@ namespace
 		if (!enabled) {
 			return;
 		}
-		REX::INFO("Dev keys are on: Caps Lock runs the star map survey (open the star map on a planet first); the landing event is logged");
+		REX::INFO("Dev keys are on: Caps Lock = star map snapshot, Scroll Lock = watch who fills the markers (open the star map on a planet first); the landing event is logged");
 		g_devEvents = true;
 		std::thread([] {
 			bool was = false;
@@ -1806,6 +1834,12 @@ namespace
 					REX::INFO("=== Snapshot #{} done ===", s_snapshot);
 				}
 				was = down;
+				static bool wasScroll = false;
+				const bool  scroll = IsKeyDown(0x91);  // VK_SCROLL
+				if (scroll && !wasScroll) {
+					WatchMarkerFill();
+				}
+				wasScroll = scroll;
 			}
 		}).detach();
 	}
