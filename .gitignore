@@ -1,0 +1,9 @@
+.xmake/
+.vs/
+.vscode/
+build/
+vs*/
+*.zip
+*.dll
+*.pdb
+compile_commands.json

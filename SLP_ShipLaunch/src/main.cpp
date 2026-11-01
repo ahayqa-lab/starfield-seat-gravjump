@@ -1,0 +1,2392 @@
+﻿// Ship Launch panel helper.
+// The star map keeps its plotted course only while it is open, so this plugin remembers the course
+// (every leg of it) whenever the player uses the map. The launch panel then asks for travel through the
+// SLP_AutoExecuteRoute global:
+//   1 = grav jump: start the game's own grav jump along the remembered course, no map involved.
+//       The game normally does this after the pilot's cockpit animation (GravJumpInitiateCompleteHandler);
+//       the spool-up, jump and arrival then run as usual.
+//   2 = map travel: the panel opened the star map; hide it, re-plot the course and press "Execute Route".
+//   3 = set by this plugin: grav jump not possible right now, the panel should fall back to map travel.
+//   6/7/8 = set by this plugin: the game refused the jump - not enough fuel / out of range / past a rejected
+//       system (then map travel, like 3).
+//   5 = refresh the panel's "Grav jump to" menu (button names, SLP_DestinationCount); reset to 0 when done.
+// Recent destinations: every course plotted on the map and every arrival is kept (newest first, at most 8) in
+// Data\SFSE\Plugins\SLP_ShipLaunch_Destinations.txt, so the panel can jump there later without the map.
+// SLP_DestinationChoice (set by the panel, 0-based) picks one of them for the next request; -1 = last course.
+//
+// Seat jump (the main way to use this now, no panel and no plugin file needed): plot a course on the map, close the map,
+// then hold a key (SLP_ShipLaunch.ini, default Y) in the pilot seat. That runs the map's own "Execute Route" function
+// with the remembered course, so the cockpit animation and the normal jump (GravJumpQTE keys, spool-up, Seamless Grav
+// Jumps, arrival) follow as if Execute had been pressed in the map.
+
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <map>
+#include <sstream>
+
+#include "guard.h"
+#include "hudui.h"
+#include "prompt.h"
+#include "safemem.h"
+#include "seatinput.h"
+std::string WatchWrites(std::uintptr_t a_address, int a_milliseconds);  // watch.cpp (hardware write watchpoint)
+
+namespace
+{
+	constexpr auto kStarMapMenu = "GalaxyStarMapMenu";
+	constexpr auto kFlagEditorID = "SLP_AutoExecuteRoute";
+	constexpr float kRequestGravJump = 1.0f;
+	constexpr float kRequestMapTravel = 2.0f;
+	constexpr float kGravJumpRefused = 3.0f;
+	constexpr float kRefreshDestinations = 5.0f;
+	constexpr std::size_t kMaxDestinations = 8;  // destination menu buttons before Cancel
+	const std::filesystem::path kDestinationsFile{ R"(Data\SFSE\Plugins\SLP_ShipLaunch_Destinations.txt)" };
+	constexpr auto kFlagPollInterval = std::chrono::milliseconds(100);  // how often the panel's request is checked
+	constexpr auto kPollInterval = std::chrono::milliseconds(250);      // course tracking while the player uses the map
+	constexpr auto kTravelTick = std::chrono::milliseconds(50);         // retry rate while starting map travel
+	constexpr auto kMinMapAge = std::chrono::milliseconds(150);         // don't touch the map in its very first frames
+	constexpr auto kExecuteRetry = std::chrono::milliseconds(1000);     // wait between Execute Route attempts
+	constexpr auto kTravelTimeout = std::chrono::milliseconds(5000);    // give up and show the map normally
+
+	// Found by reverse engineering Starfield 1.16.244; only used on that exact version.
+	const REL::Version kSupportedGame{ 1, 16, 244, 0 };
+	constexpr std::size_t kSetRouteDestination = 0x16BB3B0;  // void (StarMapMenu*, std::uint32_t destinationID)
+	constexpr std::size_t kStartShipGravJump = 0x210EA50;    // bool (TESObjectREFR* ship, Route*): spool-up, jump, travel
+	constexpr std::size_t kRouteCount = 0x1280;              // StarMapMenu: std::uint32_t, number of route legs
+	constexpr std::size_t kRouteLegs = 0x1288;               // StarMapMenu: leg array, 0x28 bytes each
+	constexpr std::size_t kRouteLegSize = 0x28;              //   leg: +0 system ID, +4 destination ID
+	constexpr std::size_t kSingleTargetFlag = 0x12B8;        // StarMapMenu: bool, single destination stored separately
+	constexpr std::size_t kSingleTarget = 0x1294;            // StarMapMenu: std::uint32_t destination ID when the flag is set
+	constexpr std::size_t kMapData = 0x1230;                 // StarMapMenu: pointers the route code uses; null until set up
+	constexpr std::size_t kMapView = 0x1240;
+	constexpr std::size_t kJumpStateValue = 0x5EA0168;       // ActorValueInfo*: ship's "grav jump in progress" value (1 while jumping)
+	constexpr std::size_t kJumpSpoolValue = 0x5EA0110;       // ActorValueInfo*: ship's spool value (counts up to 0, then the jump completes)
+	constexpr std::size_t kActorValueOwner = 0x70;           // TESObjectREFR: ActorValueOwner sub-object; vfunc 1 = GetActorValue
+	constexpr std::size_t kGetSpaceshipPilot = 0x21159B0;    // Actor* (TESObjectREFR* ship)
+	constexpr std::size_t kJumpCompletionPilotCall = 0x210D7D9;  // the jump completion's GetSpaceshipPilot call
+	constexpr auto        kPanelJumpTimeout = std::chrono::seconds(90);  // forget a panel jump that never completes
+
+	// Spool-up diagnostics: LogSpoolState is logged once per panel jump; the per-ship update hook and the 20 s
+	// polling (InstallShipUpdateDiagnostics / StartSpoolDiagnostics) are no longer installed - kept for debugging.
+	constexpr std::size_t kShipUpdateCall = 0x17CAA98;     // per-ship update job: call to the ship update (TESObjectREFR*, float dt)
+	constexpr std::size_t kShipUpdate = 0x2112320;
+	constexpr std::size_t kGravDrivePowerValue = 0x5EA0F28;  // ActorValueInfo*: used to find the ship's grav drive system
+	constexpr std::size_t kGetShipSystem = 0x215A6E0;      // void* (TESObjectREFR* ship, ActorValueInfo*)
+	constexpr std::size_t kGetSpoolRate = 0x2153930;       // float (void* system)
+	constexpr std::size_t kSystemPowerValue = 0x38;        // ship system: ActorValueInfo* holding its assigned power
+	constexpr std::size_t kSystemMaxPower = 0x60;          // ship system: std::int32_t max power
+	constexpr std::uint32_t kGravJumpArrived = 2;          // GravJumpEvent states seen: 0 initiated, 1 jump completed, 2 arrived
+	constexpr auto        kDiagnosticsInterval = std::chrono::milliseconds(500);
+	constexpr int         kDiagnosticsSamples = 40;
+
+	struct RouteLeg
+	{
+		std::uint32_t system;
+		std::uint32_t destination;
+	};
+
+	// The compact route the ship travel code takes (built by the map from its legs).
+	struct Route
+	{
+		std::uint32_t size;      // 00
+		std::uint32_t capacity;  // 04
+		RouteLeg*     legs;      // 08
+	};
+	static_assert(sizeof(Route) == 0x10);
+
+	using Clock = std::chrono::steady_clock;
+
+	std::atomic_bool      g_starMapOpen = false;
+	std::atomic_bool      g_seatJump = false;  // a jump started with the seat key is under way (it may go to a mission, or stop short of the course's end)
+	std::mutex            g_courseLock;
+	std::vector<RouteLeg> g_rememberedCourse;  // guarded by g_courseLock
+	std::vector<std::vector<RouteLeg>> g_recentCourses;  // newest first; guarded by g_courseLock
+
+	// During an autotest, panel requests resumed from the save are ignored until the scenario runs.
+	std::atomic_bool g_autotestActive = false;
+	std::atomic_bool g_autotestScenarioStarted = false;
+
+	// The ship of a grav jump started from the panel, until its completion (game thread only).
+	RE::TESObjectREFR* g_panelJumpShip = nullptr;
+	Clock::time_point  g_panelJumpStart;
+	std::uintptr_t     g_originalGetSpaceshipPilot = 0;
+
+	// The jump only travels when the game sees the player as the ship's pilot, which it only does while the
+	// player sits in the pilot seat. For a panel jump, the completion is told the player is the pilot.
+	RE::Actor* GetPilotForJumpCompletion(RE::TESObjectREFR* a_ship)
+	{
+		const auto pilot = reinterpret_cast<RE::Actor* (*)(RE::TESObjectREFR*)>(g_originalGetSpaceshipPilot)(a_ship);
+		if (!a_ship || a_ship != g_panelJumpShip) {
+			return pilot;
+		}
+		g_panelJumpShip = nullptr;
+		if (Clock::now() - g_panelJumpStart > kPanelJumpTimeout) {
+			return pilot;
+		}
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (pilot != player) {
+			REX::INFO("Panel grav jump completing: counting the player as the pilot");
+		}
+		return player;
+	}
+
+	bool InstallJumpCompletionHook()
+	{
+		const auto site = REL::Offset(kJumpCompletionPilotCall).address();
+		const auto bytes = reinterpret_cast<const std::uint8_t*>(site);
+		const auto target = site + 5 + *reinterpret_cast<const std::int32_t*>(site + 1);
+		if (bytes[0] != 0xE8 || target != REL::Offset(kGetSpaceshipPilot).address()) {
+			REX::WARN("Jump completion pilot call not found where expected; grav jump from the panel disabled");
+			return false;
+		}
+		g_originalGetSpaceshipPilot = REL::GetTrampoline().write_call<5>(site, &GetPilotForJumpCompletion);
+		return true;
+	}
+
+	bool g_gravJumpAvailable = false;
+
+	// --- spool-up diagnostics ---
+	std::uintptr_t        g_originalShipUpdate = 0;
+	std::atomic<void*>    g_diagnosticsShip = nullptr;
+	std::atomic<int>      g_diagnosticsUpdates = 0;
+
+	void ShipUpdateWithDiagnostics(RE::TESObjectREFR* a_ship, float a_deltaTime)
+	{
+		if (a_ship && a_ship == g_diagnosticsShip.load()) {
+			++g_diagnosticsUpdates;
+		}
+		reinterpret_cast<void (*)(RE::TESObjectREFR*, float)>(g_originalShipUpdate)(a_ship, a_deltaTime);
+	}
+
+	void InstallShipUpdateDiagnostics()
+	{
+		const auto site = REL::Offset(kShipUpdateCall).address();
+		const auto bytes = reinterpret_cast<const std::uint8_t*>(site);
+		const auto target = site + 5 + *reinterpret_cast<const std::int32_t*>(site + 1);
+		if (bytes[0] != 0xE8 || target != REL::Offset(kShipUpdate).address()) {
+			REX::WARN("Ship update call not found where expected; spool diagnostics off");
+			return;
+		}
+		g_originalShipUpdate = REL::GetTrampoline().write_call<5>(site, &ShipUpdateWithDiagnostics);
+	}
+
+	RE::TESForm* GetGameForm(std::size_t a_slot)
+	{
+		static REL::Relocation<std::uintptr_t> base{ REL::Offset(0) };
+		return *reinterpret_cast<RE::TESForm**>(base.address() + a_slot);
+	}
+
+	void LogSpoolState(RE::TESObjectREFR* a_ship, int a_sample)
+	{
+		const auto owner = reinterpret_cast<std::uintptr_t>(a_ship) + kActorValueOwner;
+		const auto vtable = *reinterpret_cast<std::uintptr_t**>(owner);
+		const auto getValue = reinterpret_cast<float (*)(std::uintptr_t, RE::TESForm*)>(vtable[1]);
+		const auto getModifier = reinterpret_cast<float (*)(std::uintptr_t, std::uint32_t, RE::TESForm*)>(vtable[8]);
+
+		const auto state = GetGameForm(kJumpStateValue);
+		const auto spool = GetGameForm(kJumpSpoolValue);
+		const auto power = GetGameForm(kGravDrivePowerValue);
+		static REL::Relocation<void* (*)(RE::TESObjectREFR*, RE::TESForm*)> getShipSystem{ REL::Offset(kGetShipSystem) };
+		static REL::Relocation<float (*)(void*)> getSpoolRate{ REL::Offset(kGetSpoolRate) };
+		const auto gravDrive = power ? getShipSystem(a_ship, power) : nullptr;
+		const auto formFlags = *reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(a_ship) + 0x20);
+
+		REX::INFO("Spool #{}: state {} | spool {} (modifier {}) | grav drive {} rate {} | flags {:08X} (skip bits 11:{} 23:{}) | updates {}",
+			a_sample,
+			state ? getValue(owner, state) : -1.0f,
+			spool ? getValue(owner, spool) : -1.0f,
+			spool ? getModifier(owner, 2, spool) : -1.0f,
+			gravDrive ? "found" : "MISSING",
+			gravDrive ? getSpoolRate(gravDrive) : -1.0f,
+			formFlags, (formFlags >> 11) & 1, (formFlags >> 23) & 1,
+			g_diagnosticsUpdates.load());
+	}
+
+	void StartSpoolDiagnostics(RE::TESObjectREFR* a_ship)
+	{
+		g_diagnosticsShip = a_ship;
+		g_diagnosticsUpdates = 0;
+		std::thread([a_ship] {
+			for (int sample = 1; sample <= kDiagnosticsSamples; ++sample) {
+				std::this_thread::sleep_for(kDiagnosticsInterval);
+				if (g_diagnosticsShip.load() != a_ship) {
+					return;
+				}
+				SFSE::GetTaskInterface()->AddTask([a_ship, sample] {
+					const auto player = RE::PlayerCharacter::GetSingleton();
+					if (player && player->GetSpaceship(true) == a_ship) {
+						LogSpoolState(a_ship, sample);
+					}
+				});
+			}
+			g_diagnosticsShip = nullptr;
+		}).detach();
+	}
+
+	RE::TESGlobal* GetFlag()
+	{
+		static auto* flag = RE::TESForm::LookupByEditorID<RE::TESGlobal>(kFlagEditorID);
+		return flag;
+	}
+
+	std::vector<RouteLeg> GetRememberedCourse()
+	{
+		std::scoped_lock lock{ g_courseLock };
+		return g_rememberedCourse;
+	}
+
+	std::uint32_t GetRememberedDestination()
+	{
+		std::scoped_lock lock{ g_courseLock };
+		return g_rememberedCourse.empty() ? 0 : g_rememberedCourse.back().destination;
+	}
+
+	// --- recent destinations ---
+
+	// Planet/moon/star names exported from Starfield.esm by the builder (the planet record has no name at runtime).
+	const std::filesystem::path kNamesFile{ R"(Data\SFSE\Plugins\SLP_ShipLaunch_Names.txt)" };
+	std::unordered_map<std::uint32_t, std::string> g_names;
+
+	void LoadNames()
+	{
+		std::ifstream in(kNamesFile);
+		for (std::string line; std::getline(in, line);) {
+			const auto eq = line.find('=');
+			if (eq == std::string::npos) {
+				continue;
+			}
+			try {
+				g_names[static_cast<std::uint32_t>(std::stoul(line.substr(0, eq), nullptr, 16))] = line.substr(eq + 1);
+			} catch (const std::exception&) {}
+		}
+		REX::INFO("Loaded {} destination names", g_names.size());
+	}
+
+	// A form of this mod by its plugin-local ID: same file prefix as the flag global (light plugin: FE xxx ...).
+	template <class T>
+	T* GetOurForm(std::uint32_t a_localID)
+	{
+		const auto flag = RE::TESForm::LookupByEditorID<RE::TESGlobal>(kFlagEditorID);
+		const auto form = flag ? RE::TESForm::LookupByID((flag->GetFormID() & 0xFFFFF000) | a_localID) : nullptr;
+		return form ? form->As<T>() : nullptr;
+	}
+	constexpr std::uint32_t kDestinationMenuID = 0x809;
+	constexpr std::uint32_t kDestinationCountID = 0x80A;
+	constexpr std::uint32_t kDestinationChoiceID = 0x80B;
+
+	// Editor IDs are all the game has for some places: "scTheEye" -> "The Eye", "SAlphaCentauri" -> "Alpha Centauri".
+	std::string PrettyEditorId(std::string_view a_id)
+	{
+		std::string id(a_id);
+		const auto  upper = [&](std::size_t i) { return i < id.size() && std::isupper(static_cast<unsigned char>(id[i])) != 0; };
+		if (id.size() > 3 && id[0] == 's' && id[1] == 'c' && upper(2)) {  // "sc" marks a space location
+			id.erase(0, 2);
+		} else if (id.size() > 2 && (id[0] == 'S' || id[0] == 'P') && upper(1)) {  // "S" star, "P" planet
+			id.erase(0, 1);
+		}
+		std::string out;
+		for (std::size_t i = 0; i < id.size(); ++i) {
+			if (id[i] == '_') {
+				out += ' ';
+				continue;
+			}
+			if (i > 0 && upper(i) && (std::islower(static_cast<unsigned char>(id[i - 1])) || std::isdigit(static_cast<unsigned char>(id[i - 1])))) {
+				out += ' ';
+			}
+			out += id[i];
+		}
+		return out;
+	}
+
+	// The destination's in-game name (planet / moon), e.g. "Altair II".
+	std::string DestinationName(std::uint32_t a_id)
+	{
+		if (const auto it = g_names.find(a_id); it != g_names.end()) {
+			return it->second;
+		}
+		const auto form = RE::TESForm::LookupByID(a_id);
+		if (!form) {
+			return std::format("{:08X}", a_id);
+		}
+		static REL::Relocation<void*> formType{ RE::RTTI::TESForm };
+		static REL::Relocation<void*> fullNameType{ RE::RTTI::TESFullName };
+		const auto fullName = static_cast<RE::TESFullName*>(RE::RTDynamicCast(form, 0, formType.get(), fullNameType.get(), false));
+		const auto name = fullName ? fullName->GetFullName() : nullptr;
+		if (name && *name) {
+			return name;
+		}
+		const auto editorID = form->GetFormEditorID();
+		return editorID && *editorID ? PrettyEditorId(editorID) : std::format("{:08X}", a_id);
+	}
+
+	// Button text: "Altair II (Altair)" - destination and its star system.
+	std::string CourseLabel(const std::vector<RouteLeg>& a_course)
+	{
+		const auto destination = DestinationName(a_course.back().destination);
+		const auto system = DestinationName(a_course.back().system);
+		return system.empty() || system == destination || g_names.find(a_course.back().system) == g_names.end() ? destination : destination + " (" + system + ")";
+	}
+
+	void SaveDestinations(const std::vector<std::vector<RouteLeg>>& a_courses)
+	{
+		std::ofstream out(kDestinationsFile, std::ios::trunc);
+		out << "# Ship Launch: recent grav jump destinations, newest first (legs system:destination, hex form IDs)\n";
+		for (const auto& course : a_courses) {
+			for (std::size_t i = 0; i < course.size(); ++i) {
+				out << (i ? "," : "") << std::format("{:08X}:{:08X}", course[i].system, course[i].destination);
+			}
+			out << " ; " << DestinationName(course.back().destination) << '\n';
+		}
+	}
+
+	void LoadDestinations()
+	{
+		std::ifstream in(kDestinationsFile);
+		std::vector<std::vector<RouteLeg>> courses;
+		for (std::string line; std::getline(in, line);) {
+			line = line.substr(0, line.find(';'));
+			if (line.empty() || line.starts_with('#')) {
+				continue;
+			}
+			std::vector<RouteLeg> course;
+			std::stringstream legs(line);
+			for (std::string leg; std::getline(legs, leg, ',');) {
+				const auto colon = leg.find(':');
+				if (colon == std::string::npos) {
+					continue;
+				}
+				try {
+					course.push_back({ static_cast<std::uint32_t>(std::stoul(leg.substr(0, colon), nullptr, 16)),
+						static_cast<std::uint32_t>(std::stoul(leg.substr(colon + 1), nullptr, 16)) });
+				} catch (const std::exception&) {}
+			}
+			if (!course.empty() && courses.size() < kMaxDestinations) {
+				courses.push_back(std::move(course));
+			}
+		}
+		std::scoped_lock lock{ g_courseLock };
+		g_recentCourses = std::move(courses);
+		if (g_rememberedCourse.empty() && !g_recentCourses.empty()) {
+			g_rememberedCourse = g_recentCourses.front();  // "travel along plotted course" works after a restart too
+		}
+		REX::INFO("Loaded {} recent destination(s)", g_recentCourses.size());
+	}
+
+	// Writes the destination names onto the panel's "Grav jump to" buttons (game thread).
+	void RefreshDestinationMenu()
+	{
+		std::vector<std::vector<RouteLeg>> courses;
+		{
+			std::scoped_lock lock{ g_courseLock };
+			courses = g_recentCourses;
+		}
+		const auto menu = GetOurForm<RE::BGSMessage>(kDestinationMenuID);
+		const auto count = GetOurForm<RE::TESGlobal>(kDestinationCountID);
+		if (!menu || !count) {
+			REX::WARN("Destination menu or count global not found");
+			return;
+		}
+		const auto buttons = std::min<std::size_t>(kMaxDestinations, menu->menuButtons.size());
+		for (std::size_t i = 0; i < buttons; ++i) {
+			if (const auto button = menu->menuButtons[static_cast<std::uint32_t>(i)]) {
+				button->text = i < courses.size() ? CourseLabel(courses[i]).c_str() : "";
+			}
+		}
+		count->value = static_cast<float>(std::min(courses.size(), buttons));
+		std::string labels;
+		for (std::size_t i = 0; i < std::min(courses.size(), buttons); ++i) {
+			labels += std::format(" [{}] {}", i + 1, CourseLabel(courses[i]));
+		}
+		REX::INFO("Destination menu:{}", labels.empty() ? " (empty)" : labels);
+	}
+
+	// Puts a course at the top of the recent list (game thread).
+	void AddRecentCourse(const std::vector<RouteLeg>& a_course, const char* a_reason)
+	{
+		if (a_course.empty()) {
+			return;
+		}
+		std::vector<std::vector<RouteLeg>> courses;
+		{
+			std::scoped_lock lock{ g_courseLock };
+			const auto destination = a_course.back().destination;
+			std::erase_if(g_recentCourses, [destination](const auto& c) { return c.back().destination == destination; });
+			g_recentCourses.insert(g_recentCourses.begin(), a_course);
+			if (g_recentCourses.size() > kMaxDestinations) {
+				g_recentCourses.resize(kMaxDestinations);
+			}
+			courses = g_recentCourses;
+		}
+		SaveDestinations(courses);
+		RefreshDestinationMenu();
+		REX::INFO("Recent destination ({}): {}", a_reason, DestinationName(a_course.back().destination));
+	}
+
+	// The panel picked one of the recent destinations: make it the course for this request (game thread).
+	void ApplyDestinationChoice()
+	{
+		const auto choice = GetOurForm<RE::TESGlobal>(kDestinationChoiceID);
+		if (!choice || choice->value < 0.0f) {
+			return;
+		}
+		const auto index = static_cast<std::size_t>(choice->value);
+		choice->value = -1.0f;
+		std::scoped_lock lock{ g_courseLock };
+		if (index < g_recentCourses.size()) {
+			g_rememberedCourse = g_recentCourses[index];
+			REX::INFO("Panel picked recent destination {} ({:08X})", index, g_rememberedCourse.back().destination);
+		} else {
+			REX::WARN("Panel picked destination {} but only {} are known", index, g_recentCourses.size());
+		}
+	}
+
+	RE::IMenu* GetStarMap()
+	{
+		const auto ui = RE::UI::GetSingleton();
+		const auto menu = ui ? ui->GetMenu(kStarMapMenu) : nullptr;
+		return menu.get();
+	}
+
+	template <class T>
+	T& Field(const void* a_base, std::size_t a_offset)
+	{
+		return *reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(a_base) + a_offset);
+	}
+
+	bool IsMapReady(RE::IMenu* a_menu)
+	{
+		return Field<void*>(a_menu, kMapData) && Field<void*>(a_menu, kMapView);
+	}
+
+	std::vector<RouteLeg> GetMapCourse(RE::IMenu* a_menu)
+	{
+		std::vector<RouteLeg> course;
+		if (Field<bool>(a_menu, kSingleTargetFlag)) {
+			return course;  // single-destination targets (outposts, landing sites) aren't leg routes
+		}
+		const auto count = Field<std::uint32_t>(a_menu, kRouteCount);
+		const auto legs = Field<std::byte*>(a_menu, kRouteLegs);
+		for (std::uint32_t i = 0; i < count && legs; ++i) {
+			course.push_back({ Field<std::uint32_t>(legs, i * kRouteLegSize), Field<std::uint32_t>(legs, i * kRouteLegSize + 4) });
+		}
+		return course;
+	}
+
+	// Mirrors how the game reads the current route destination (start of SetRouteDestination).
+	std::uint32_t GetRouteDestination(RE::IMenu* a_menu)
+	{
+		if (Field<bool>(a_menu, kSingleTargetFlag)) {
+			return Field<std::uint32_t>(a_menu, kSingleTarget);
+		}
+		const auto course = GetMapCourse(a_menu);
+		return course.empty() ? 0 : course.back().destination;
+	}
+
+	void SetRouteDestination(RE::IMenu* a_menu, std::uint32_t a_destination)
+	{
+		using func_t = void(RE::IMenu*, std::uint32_t);
+		static REL::Relocation<func_t*> func{ REL::Offset(kSetRouteDestination) };
+		func(a_menu, a_destination);
+	}
+
+	// Hides or shows the map's Flash interface (buttons, text, markers); the 3D star view stays.
+	void SetInterfaceVisible(RE::IMenu* a_menu, bool a_visible)
+	{
+		if (!a_menu->uiMovie || !a_menu->uiMovie->asMovieRoot) {
+			return;
+		}
+		RE::Scaleform::GFx::Value root;
+		if (a_menu->uiMovie->asMovieRoot->GetVariable(&root, a_menu->GetRootPath()) && root.IsDisplayObject()) {
+			root.SetMember("visible", RE::Scaleform::GFx::Value(a_visible));
+		}
+	}
+
+	// The star map receives the "Execute Route" button press as an event; deliver one to it directly.
+	bool ExecuteRoute(RE::IMenu* a_menu)
+	{
+		static REL::Relocation<void*> menuType{ RE::RTTI::IMenu };
+		static REL::Relocation<void*> sinkType{ RE::RTTI::BSTEventSink_StarMapMenu_ExecuteRoute_ };
+		const auto sink = static_cast<RE::BSTEventSink<RE::StarMapMenu_ExecuteRoute>*>(
+			RE::RTDynamicCast(a_menu, 0, menuType.get(), sinkType.get(), false));
+		if (!sink) {
+			REX::WARN("Star map has no ExecuteRoute handler");
+			return false;
+		}
+		alignas(16) std::byte event[0x40]{};  // the event carries no data we know of; keep it zeroed
+		sink->ProcessEvent(*reinterpret_cast<const RE::StarMapMenu_ExecuteRoute*>(event), nullptr);
+		return true;
+	}
+
+	void RememberCourse()
+	{
+		const auto menu = GetStarMap();
+		if (!menu || !IsMapReady(menu)) {
+			return;
+		}
+		auto course = GetMapCourse(menu);
+		if (course.empty()) {
+			return;
+		}
+		{
+			std::scoped_lock lock{ g_courseLock };
+			const bool changed = course.size() != g_rememberedCourse.size() ||
+			                     !std::equal(course.begin(), course.end(), g_rememberedCourse.begin(),
+									 [](const RouteLeg& a, const RouteLeg& b) { return a.system == b.system && a.destination == b.destination; });
+			if (!changed) {
+				return;
+			}
+			g_rememberedCourse = course;
+			REX::INFO("Remembered course with {} leg(s):", g_rememberedCourse.size());
+			for (const auto& leg : g_rememberedCourse) {
+				REX::INFO("  system {:08X} -> {:08X}", leg.system, leg.destination);
+			}
+		}
+		AddRecentCourse(course, "plotted on the map");
+	}
+
+	// One of the ship's grav jump actor values (-1 if the value isn't set up).
+	float GetShipValue(RE::TESObjectREFR* a_ship, std::size_t a_valueSlot)
+	{
+		const auto value = GetGameForm(a_valueSlot);
+		if (!value) {
+			return -1.0f;
+		}
+		const auto owner = reinterpret_cast<std::uintptr_t>(a_ship) + kActorValueOwner;
+		using GetActorValue_t = float (*)(std::uintptr_t, RE::TESForm*);
+		const auto getActorValue = reinterpret_cast<GetActorValue_t>((*reinterpret_cast<std::uintptr_t**>(owner))[1]);
+		return getActorValue(owner, value);
+	}
+
+	// Logs one of the ship's grav jump actor values (diagnostics: shows whether the jump really started).
+	void LogShipValue(RE::TESObjectREFR* a_ship, std::size_t a_valueSlot, const char* a_label)
+	{
+		const auto value = GetGameForm(a_valueSlot);
+		if (!value) {
+			REX::INFO("  {}: actor value not set", a_label);
+			return;
+		}
+		REX::INFO("  {} ({} {:08X}) = {}", a_label, value->GetFormEditorID(), value->GetFormID(), GetShipValue(a_ship, a_valueSlot));
+	}
+
+	// Grav drive power to put back once a panel jump has arrived (game thread only).
+	struct PowerRestore
+	{
+		RE::TESObjectREFR*  ship{ nullptr };
+		RE::ActorValueInfo* value{ nullptr };
+		float               power{ 0.0f };
+	};
+	PowerRestore g_gravDrivePowerRestore;
+
+	void RestoreGravDrivePower()
+	{
+		auto& restore = g_gravDrivePowerRestore;
+		if (!restore.ship || !restore.value) {
+			return;
+		}
+		const auto owner = reinterpret_cast<RE::ActorValueOwner*>(reinterpret_cast<std::uintptr_t>(restore.ship) + kActorValueOwner);
+		owner->SetActorValue(*restore.value, restore.power);
+		REX::INFO("Grav drive power restored to {}", restore.power);
+		restore = {};
+	}
+
+	// A ship nobody has taken the helm of has its systems unpowered, and the grav drive's spool rate follows
+	// its assigned power, so the jump would never spool up. Give the grav drive its full power, as the helm would.
+	void PowerUpGravDrive(RE::TESObjectREFR* a_ship)
+	{
+		const auto owner = reinterpret_cast<RE::ActorValueOwner*>(reinterpret_cast<std::uintptr_t>(a_ship) + kActorValueOwner);
+		static REL::Relocation<void* (*)(RE::TESObjectREFR*, RE::TESForm*)> getShipSystem{ REL::Offset(kGetShipSystem) };
+		static REL::Relocation<float (*)(void*)> getSpoolRate{ REL::Offset(kGetSpoolRate) };
+		const auto systemValue = GetGameForm(kGravDrivePowerValue);
+		const auto gravDrive = systemValue ? reinterpret_cast<std::uintptr_t>(getShipSystem(a_ship, systemValue)) : 0;
+		if (!gravDrive) {
+			REX::WARN("Grav drive not found on the ship");
+			return;
+		}
+		const auto powerValue = *reinterpret_cast<RE::ActorValueInfo**>(gravDrive + kSystemPowerValue);
+		const auto maxPower = *reinterpret_cast<std::int32_t*>(gravDrive + kSystemMaxPower);
+		if (!powerValue) {
+			REX::WARN("Grav drive has no power actor value");
+			return;
+		}
+		const auto assigned = owner->GetActorValue(*powerValue);
+		REX::INFO("Grav drive ({}): power {} of {}, spool rate {}", powerValue->GetFormEditorID(), assigned, maxPower,
+			getSpoolRate(reinterpret_cast<void*>(gravDrive)));
+		if (assigned < static_cast<float>(maxPower)) {
+			g_gravDrivePowerRestore = { a_ship, powerValue, assigned };
+			owner->SetActorValue(*powerValue, static_cast<float>(maxPower));
+			REX::INFO("  powered up: power {} , spool rate {}", owner->GetActorValue(*powerValue),
+				getSpoolRate(reinterpret_cast<void*>(gravDrive)));
+		}
+	}
+
+	// The game's grav jump check (the jump start runs it first and silently does nothing unless it returns 0):
+	// int (TESObjectREFR* ship, Route*, JumpCheckInfo* out, int extraJumps, bool skipChecks, bool unknown).
+	// Results: 0 ok, 1 not enough fuel, 2 a leg is beyond the jump range, 3 the course continues past a system
+	// the check rejects (unexplored?). See re-gravjump.md.
+	constexpr std::size_t kCheckGravJump = 0x2110180;
+	constexpr std::size_t kGetJumpRange = 0x2110B80;  // float (TESObjectREFR* ship, int): the ship's grav jump range (light years)
+	constexpr std::size_t kShipValueA = 0x5EA01C0;  // ship actor values the check reads (names logged at runtime)
+	constexpr std::size_t kShipValueB = 0x5EA0218;
+	constexpr std::size_t kShipValueC = 0x5EA0270;
+	struct JumpCheckInfo
+	{
+		std::int32_t failedLeg;     // 00 first leg that failed (0x7FFFFFFF = none)
+		std::int32_t jumps;         // 04
+		float        fuelNeeded;    // 08
+		float        fuelReserved;  // 0C
+		float        distance;      // 10 light years
+		std::int32_t unk14;         // 14
+		double       time;          // 18
+		std::byte    pad[0x40];     // room in case the game writes more
+	};
+	int g_refusalReason = 0;  // last CheckJump result (game thread)
+
+	int CheckJump(RE::TESObjectREFR* a_ship, Route& a_route)
+	{
+		using func_t = int(RE::TESObjectREFR*, Route*, JumpCheckInfo*, std::int32_t, bool, bool);
+		static REL::Relocation<func_t*> checkGravJump{ REL::Offset(kCheckGravJump) };
+		JumpCheckInfo info{};
+		const auto result = checkGravJump(a_ship, &a_route, &info, 0, false, false);
+		static REL::Relocation<float (*)(RE::TESObjectREFR*, std::int32_t)> getJumpRange{ REL::Offset(kGetJumpRange) };
+		REX::INFO("  ship jump range {} LY", getJumpRange(a_ship, 0));
+		REX::INFO("Grav jump refused by the game: check result {} ({}) | failed leg {} jumps {} fuel needed {} reserved {} distance {}",
+			result, result == 1 ? "not enough fuel" : result == 2 ? "out of range" : result == 3 ? "past a rejected system" : "?",
+			info.failedLeg, info.jumps, info.fuelNeeded, info.fuelReserved, info.distance);
+		for (const auto slot : { kShipValueA, kShipValueB, kShipValueC }) {
+			const auto value = GetGameForm(slot);
+			REX::INFO("  ship value {:X}: {} = {}", slot, value ? value->GetFormEditorID() : "none", GetShipValue(a_ship, slot));
+		}
+		return result;
+	}
+
+	// Starts the game's own grav jump along the remembered course, as if the pilot had just finished the
+	// cockpit animation. Returns false (and logs why) when that isn't possible right now.
+	bool StartGravJump()
+	{
+		g_refusalReason = 0;
+		g_seatJump = false;
+		if (!g_gravJumpAvailable) {
+			REX::INFO("Grav jump refused: jump completion hook not installed");
+			return false;
+		}
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetSpaceship(true) : nullptr;
+		if (!ship) {
+			REX::INFO("Grav jump refused: player is not in a ship");
+			return false;
+		}
+		if (!ship->IsInSpace(false)) {
+			REX::INFO("Grav jump refused: ship is not in space");
+			return false;
+		}
+		if (ship->IsSpaceshipDocked()) {
+			REX::INFO("Grav jump refused: ship is docked");
+			return false;
+		}
+		auto course = GetRememberedCourse();
+		if (course.empty()) {
+			REX::INFO("Grav jump refused: no course remembered");
+			return false;
+		}
+
+		PowerUpGravDrive(ship);
+
+		Route route{ static_cast<std::uint32_t>(course.size()), static_cast<std::uint32_t>(course.size()), course.data() };
+		REX::INFO("Starting grav jump: {} leg(s), destination {:08X}", route.size, course.back().destination);
+		LogShipValue(ship, kJumpStateValue, "jump state before");
+		g_panelJumpShip = ship;
+		g_panelJumpStart = Clock::now();
+		using func_t = bool(RE::TESObjectREFR*, Route*);
+		static REL::Relocation<func_t*> startShipGravJump{ REL::Offset(kStartShipGravJump) };
+		startShipGravJump(ship, &route);
+		// The game skips the jump without a word if the route fails its range/fuel check; the state value tells.
+		LogShipValue(ship, kJumpStateValue, "jump state after");
+		LogShipValue(ship, kJumpSpoolValue, "spool after");
+		if (GetShipValue(ship, kJumpStateValue) < 1.0f) {
+			g_refusalReason = CheckJump(ship, route);
+			g_panelJumpShip = nullptr;
+			RestoreGravDrivePower();
+			return false;
+		}
+		LogSpoolState(ship, 0);
+		return true;
+	}
+
+	// Drives the panel's map travel one step per tick, on the game thread.
+	class MapTravel
+	{
+	public:
+		explicit MapTravel(std::uint32_t a_destination) :
+			_destination(a_destination) {}
+
+		// Returns false when finished.
+		bool Tick()
+		{
+			const auto now = Clock::now();
+			const auto menu = GetStarMap();
+			if (!menu) {
+				if (_executedAt) {
+					REX::INFO("Star map closed, travel started");
+					return false;
+				}
+				return now - _start < kTravelTimeout;  // not open yet
+			}
+
+			if (!_hidden) {
+				SetInterfaceVisible(menu, false);
+				_hidden = true;
+			}
+
+			if (now - _start >= kTravelTimeout) {
+				REX::WARN("Travel did not start in time; showing the star map");
+				SetInterfaceVisible(menu, true);
+				return false;
+			}
+			if (now - _start < kMinMapAge || !IsMapReady(menu)) {
+				return true;
+			}
+
+			if (GetRouteDestination(menu) != _destination) {
+				REX::INFO("Plotting remembered course {:08X}", _destination);
+				SetRouteDestination(menu, _destination);
+				return true;
+			}
+			if (!_executedAt || now - *_executedAt >= kExecuteRetry) {
+				REX::INFO("Executing route to {:08X}", _destination);
+				if (!ExecuteRoute(menu)) {
+					SetInterfaceVisible(menu, true);
+					return false;
+				}
+				_executedAt = now;
+			}
+			return true;
+		}
+
+	private:
+		std::uint32_t                    _destination;
+		Clock::time_point                _start = Clock::now();
+		std::optional<Clock::time_point> _executedAt;
+		bool                             _hidden = false;
+	};
+
+	void RunMapTravel()
+	{
+		const auto destination = GetRememberedDestination();
+		if (destination == 0) {
+			REX::INFO("Star map opened by the launch panel, but no course is remembered");
+			return;
+		}
+		REX::INFO("Star map opened by the launch panel, traveling to {:08X}", destination);
+
+		auto travel = std::make_shared<MapTravel>(destination);
+		std::thread([travel] {
+			for (auto running = std::make_shared<std::atomic_bool>(true); *running;) {
+				SFSE::GetTaskInterface()->AddTask([travel, running] {
+					if (*running && !travel->Tick()) {
+						*running = false;
+					}
+				});
+				std::this_thread::sleep_for(kTravelTick);
+			}
+		}).detach();
+	}
+
+	// Watches for the panel's grav jump request (the flag set to 1 without opening the map).
+	void WatchForGravJumpRequests()
+	{
+		std::thread([] {
+			while (true) {
+				std::this_thread::sleep_for(kFlagPollInterval);
+				const auto flag = GetFlag();
+				if (flag && flag->value == kRefreshDestinations) {
+					SFSE::GetTaskInterface()->AddTask([] {
+						RefreshDestinationMenu();
+						if (const auto flag = GetFlag()) {
+							flag->value = 0.0f;
+						}
+					});
+					std::this_thread::sleep_for(kFlagPollInterval);  // let the task run before looking again
+					continue;
+				}
+				if (!flag || flag->value != kRequestGravJump) {
+					continue;
+				}
+				flag->value = 0.0f;
+				if (g_autotestActive && !g_autotestScenarioStarted) {
+					REX::INFO("[autotest] ignoring a panel request from before the scenario");
+					continue;
+				}
+				SFSE::GetTaskInterface()->AddTask([] {
+					ApplyDestinationChoice();
+					if (!StartGravJump()) {
+						if (const auto flag = GetFlag()) {
+							flag->value = g_refusalReason >= 1 && g_refusalReason <= 3 ? kGravJumpRefused + 2.0f + g_refusalReason : kGravJumpRefused;  // 6 fuel, 7 range, 8 past a rejected system
+						}
+					}
+				});
+			}
+		}).detach();
+	}
+
+	// --- Seat jump: hold a key in the pilot seat to grav jump to the remembered course (no map) ---
+	// 210E240 is what the star map's "Execute Route" calls. With the player in the pilot seat in space it plays the cockpit
+	// animation, and the vanilla jump follows from the animation's end (GravJumpQTE hooks that step). Everywhere else it
+	// fast travels, so every condition is checked here first.
+	bool IsGameplayReady();  // defined with the autotest helpers below
+
+	constexpr std::size_t kExecuteShipRoute = 0x210E240;   // void (TESObjectREFR* ship, Route*)
+	constexpr std::size_t kPlayerAtHelm = 0x2116770;       // bool (TESObjectREFR* ship, 0, 0, 0): the player sits in the ship's pilot seat
+	constexpr std::size_t kRouteStartingFlag = 0x5E6D6D4;  // ONE byte (the game writes it with mov byte ptr; the bytes after it are other flags): 1 from Execute Route until the cockpit animation starts the jump
+
+	// Menus in which a held key must not start a jump.
+	bool IsBlockingMenuOpen()
+	{
+		const auto ui = RE::UI::GetSingleton();
+		if (!ui) {
+			return true;
+		}
+		for (const auto name : { "Console", "PauseMenu", "GalaxyStarMapMenu", "LoadingMenu", "MainMenu", "DialogueMenu", "InventoryMenu", "MessageBoxMenu" }) {
+			if (ui->IsMenuOpen(name)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Power the ship's grav drive really gets (-1 if it has none). The map refuses to execute a route at 0 (while the game's
+	// "grav drive needs power" switch is on), and a jump without power would never spool up.
+	constexpr std::size_t kSystemEffectivePower = 0x21507A0;   // int (void* system)
+	constexpr std::size_t kGravDrivePowerRequired = 0x5EAA5AE;  // bool, read by the map's execute check
+	int GetGravDrivePower(RE::TESObjectREFR* a_ship)
+	{
+		static REL::Relocation<void* (*)(RE::TESObjectREFR*, RE::TESForm*)> getShipSystem{ REL::Offset(kGetShipSystem) };
+		static REL::Relocation<int (*)(void*)> getEffectivePower{ REL::Offset(kSystemEffectivePower) };
+		const auto systemValue = GetGameForm(kGravDrivePowerValue);
+		const auto gravDrive = systemValue ? getShipSystem(a_ship, systemValue) : nullptr;
+		return gravDrive ? getEffectivePower(gravDrive) : -1;
+	}
+
+	// --- The active quest's target as a route: what the HUD's "Mission" prompt does before it opens the star map ---
+	// The game keeps every quest's star map targets in a table (std::map<quest id, std::set<destination id>>, an MSVC tree) and the
+	// active quest's id in a global; the prompt plots a route to the first target with a temporary route builder and opens the map on
+	// it (decompiled 155F930). The same builder gives the route here with no menu at all, so the fuel/range work happens in the
+	// background (CheckGravJump runs on the result before anything is executed).
+	// Tree node layout: left 00, parent 08, right 10, isnil 19, map key 20, map value (the set) 28, set element 1C.
+	constexpr std::size_t kActiveQuestId = 0x5E6D6C8;       // std::uint32_t
+	constexpr std::size_t kQuestTargetTable = 0x5F2FA48;    // pointer to the table's head node
+	constexpr std::size_t kRouteBuilderCtor = 0x2104ED0;    // void (builder*)
+	constexpr std::size_t kRouteBuilderPlot = 0x2104FF0;    // 0 = route plotted; 2 already there; 3, 4, 5, 6 not possible
+	constexpr std::size_t kRouteBuilderFinish = 0x21058F0;  // void (builder*)
+	constexpr std::size_t kRouteBuilderCompact = 0x2104C80; // Route* (builder*, Route* out): the legs in the compact form the jump takes
+	constexpr std::size_t kRouteBuilderDtor = 0x1560110;    // void (builder*)
+
+	// The first star map target of the active quest, 0 if there is none.
+	std::uint32_t GetActiveQuestDestination()
+	{
+		const auto     base = REL::Offset(0).address();
+		std::uint32_t  quest = 0;
+		std::uintptr_t head = 0;
+		if (!SafeRead(base + kActiveQuestId, quest) || quest == 0 || !SafeRead(base + kQuestTargetTable, head) || !head) {
+			return 0;
+		}
+		std::uintptr_t node = 0;
+		std::uintptr_t best = head;
+		if (!SafeRead(head + 8, node)) {
+			return 0;
+		}
+		for (int guard = 0; guard < 64 && node; ++guard) {  // lower bound of the quest id
+			std::uint8_t  isNil = 1;
+			std::uint32_t key = 0;
+			if (!SafeRead(node + 0x19, isNil) || isNil || !SafeRead(node + 0x20, key)) {
+				break;
+			}
+			if (key < quest) {
+				if (!SafeRead(node + 0x10, node)) {
+					break;
+				}
+			} else {
+				best = node;
+				if (!SafeRead(node, node)) {
+					break;
+				}
+			}
+		}
+		std::uint32_t  key = 0;
+		std::uintptr_t setHead = 0;
+		std::uintptr_t first = 0;
+		std::uint32_t  destination = 0;
+		if (best == head || !SafeRead(best + 0x20, key) || quest < key || !SafeRead(best + 0x28, setHead) || !setHead ||
+			!SafeRead(setHead, first) || !first || first == setHead || !SafeRead(first + 0x1C, destination)) {
+			return 0;
+		}
+		return destination;
+	}
+
+	// The legs of a route from where the ship is to a destination (planet or star ID), from the game's own route builder.
+	std::vector<RouteLeg> PlotRouteTo(std::uint32_t a_destination, int& a_result)
+	{
+		static REL::Relocation<void (*)(void*)>                    ctor{ REL::Offset(kRouteBuilderCtor) };
+		static REL::Relocation<std::uintptr_t (*)(void*, std::uint32_t)> plot{ REL::Offset(kRouteBuilderPlot) };
+		static REL::Relocation<void (*)(void*)>                    finish{ REL::Offset(kRouteBuilderFinish) };
+		static REL::Relocation<Route* (*)(void*, Route*)>          compact{ REL::Offset(kRouteBuilderCompact) };
+		static REL::Relocation<void (*)(void*)>                    dtor{ REL::Offset(kRouteBuilderDtor) };
+
+		alignas(16) std::byte builder[0x200]{};
+		std::vector<RouteLeg> legs;
+		ctor(builder);
+		a_result = static_cast<int>(plot(builder, a_destination));
+		if (a_result == 0) {
+			finish(builder);
+			Route out{};
+			compact(builder, &out);
+			for (std::uint32_t i = 0; i < out.size && out.legs; ++i) {
+				legs.push_back(out.legs[i]);
+			}
+		}
+		dtor(builder);
+		return legs;
+	}
+
+	struct PlottedRoute
+	{
+		std::vector<RouteLeg> legs;
+		int                   result{ -1 };
+		Clock::time_point     when{};
+	};
+
+	// The route the game's builder plots from where the ship is now to a destination, kept for a few seconds: the prompt asks every tick
+	// and the route builder does real path finding. Both kinds of target (the mission and the plotted course) go through this, so both are
+	// planned fresh from the ship's current position, whatever was plotted earlier.
+	const PlottedRoute& GetPlottedRoute(std::uint32_t a_destination)
+	{
+		static std::map<std::uint32_t, PlottedRoute>               cache;
+		static std::map<std::uint32_t, std::pair<int, std::size_t>> logged;  // what the log already says about each destination
+		auto& entry = cache[a_destination];
+		if (entry.when == Clock::time_point{} || Clock::now() - entry.when > std::chrono::seconds(4)) {
+			entry = {};
+			entry.when = Clock::now();
+			const auto plotStart = Clock::now();
+			entry.legs = PlotRouteTo(a_destination, entry.result);
+			const auto        plotMicros = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - plotStart).count();
+			static std::int64_t s_worstPlot = 0;  // what the route builder costs: every 4 s per destination while the prompt is up
+			s_worstPlot = std::max<std::int64_t>(s_worstPlot, plotMicros);
+			const auto summary = std::make_pair(entry.result, entry.legs.size());
+			if (const auto it = logged.find(a_destination); it == logged.end() || it->second != summary) {
+				logged[a_destination] = summary;
+				std::string stops;
+				for (const auto& leg : entry.legs) {
+					stops += std::format("{}{} {:08X}>{:08X}", stops.empty() ? "" : ", ", DestinationName(leg.system), leg.system, leg.destination);
+				}
+				REX::INFO("Route to {:08X} ({}): route builder result {}, {} leg(s) [{}]; plotting took {} us (worst so far {} us)", a_destination, DestinationName(a_destination),
+					entry.result, entry.legs.size(), stops, plotMicros, s_worstPlot);
+			}
+		}
+		return entry;
+	}
+
+	struct JumpTarget
+	{
+		std::uint32_t         destination{ 0 };  // where the jump is meant to end up (planet / star ID)
+		std::vector<RouteLeg> legs;              // the whole route from here, from the game's route builder
+		std::string           label;
+		bool                  mission{ false };
+	};
+
+	// What the held key jumps to right now. The jump belongs to what the HUD has focused (E):
+	//  - the mission marker (the HUD shows the "Mission" prompt): the active quest's target, whatever course is plotted;
+	//  - anything else (a ship, a station ...): nothing. The prompt goes and the key does nothing;
+	//  - nothing focused (for a moment, so a switch from one target to another doesn't flash it): the course plotted in the star map.
+	// Nothing to jump to (already there, no route): nothing.
+	// a_why (if given) gets the reason when there is nothing to jump to, for the log.
+	std::optional<JumpTarget> ResolveJumpTarget(const HudUi::PromptBar& a_bar, std::string* a_why = nullptr)
+	{
+		const auto why = [&](std::string a_text) {
+			if (a_why) {
+				*a_why = std::move(a_text);
+			}
+		};
+		static Clock::time_point s_lastFocus = Clock::now();
+		const auto               now = Clock::now();
+		const bool               mission = a_bar.missionShown;
+		if (mission || a_bar.targetFocused) {
+			s_lastFocus = now;
+		}
+		if (!mission && a_bar.targetFocused) {
+			why("another target is focused");
+			return std::nullopt;
+		}
+		if (!mission && now - s_lastFocus < std::chrono::milliseconds(300)) {
+			why("a target was just released");
+			return std::nullopt;
+		}
+		const std::uint32_t destination = mission ? GetActiveQuestDestination() : GetRememberedDestination();
+		if (!destination) {
+			why(mission ? "the mission has no star map target" : "no course plotted");
+			return std::nullopt;
+		}
+		const auto& route = GetPlottedRoute(destination);
+		if (route.legs.empty()) {
+			why(std::format("no jump route to {} (route builder result {}: {})", DestinationName(destination), route.result,
+				route.result == 2 ? "already there" : "not possible"));
+			return std::nullopt;
+		}
+		return JumpTarget{ destination, route.legs, DestinationName(destination), mission };
+	}
+
+	// --- The hand-off between the game thread and the UI thread ---
+	// The HUD's scripts only run safely on the game's UI thread: it advances the menus there while the game's own update runs on other threads,
+	// and script calls from any other thread corrupted the movie (a crash dump: the game died in its script engine while a plugin thread was
+	// calling into it). So the UI thread (a callback run once per frame, see HudUi::InstallUiThreadHook) is the only one that touches the HUD:
+	// it reads the prompt bar and draws the prompt. The game thread decides from the game's state and from that last reading.
+	std::mutex        g_hudShare;       // protects the three values below; nothing else is done while it is held
+	HudUi::PromptBar  g_hudBar;         // the prompt bar as the UI thread last read it
+	Clock::time_point g_hudBarAt{};
+	Prompt::State     g_promptWanted;   // what the prompt should show (the UI thread adds the key and the hold progress)
+
+	// The UI thread's last reading of the HUD, if it is fresh enough to decide from.
+	std::optional<HudUi::PromptBar> GetHudBar()
+	{
+		std::scoped_lock lock{ g_hudShare };
+		if (!g_hudBar.found || Clock::now() - g_hudBarAt > std::chrono::milliseconds(400)) {
+			return std::nullopt;
+		}
+		return g_hudBar;
+	}
+
+	// The ship the player flies, if the player sits in its pilot seat in space and no jump is under way (game thread).
+	RE::TESObjectREFR* GetHelmShip(bool a_requireIdle, const char** a_why)
+	{
+		static REL::Relocation<bool (*)(RE::TESObjectREFR*, void*, void*, void*)> playerAtHelm{ REL::Offset(kPlayerAtHelm) };
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetSpaceship(true) : nullptr;
+		if (!ship || !ship->IsInSpace(false) || ship->IsSpaceshipDocked() || !playerAtHelm(ship, nullptr, nullptr, nullptr)) {
+			if (a_why) {
+				*a_why = "the player is not in the pilot seat of a ship in flight";
+			}
+			return nullptr;
+		}
+		const auto routeFlag = *reinterpret_cast<const std::uint8_t*>(REL::Offset(kRouteStartingFlag).address());
+		if (a_requireIdle && (routeFlag != 0 || GetShipValue(ship, kJumpStateValue) >= 1.0f)) {
+			if (a_why) {
+				*a_why = "a jump is already under way";
+			}
+			return nullptr;
+		}
+		return ship;
+	}
+
+	// The game's own jump check (fuel, range, unexplored systems) on some legs; its numbers come back in a_info.
+	int CheckLegs(RE::TESObjectREFR* a_ship, std::vector<RouteLeg> a_legs, JumpCheckInfo& a_info)
+	{
+		static REL::Relocation<int(RE::TESObjectREFR*, Route*, JumpCheckInfo*, std::int32_t, bool, bool)> check{ REL::Offset(kCheckGravJump) };
+		Route route{ static_cast<std::uint32_t>(a_legs.size()), static_cast<std::uint32_t>(a_legs.size()), a_legs.data() };
+		return check(a_ship, &route, &a_info, 0, false, false);
+	}
+
+	std::string Upper(std::string a_text)
+	{
+		std::transform(a_text.begin(), a_text.end(), a_text.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+		return a_text;
+	}
+
+	// What a hold of the key does: jump the whole way, or as far along the route as the fuel allows.
+	struct JumpPlan
+	{
+		std::vector<RouteLeg> legs;        // what gets executed
+		std::string           label;       // where that ends up (upper case)
+		int                   reach{ 0 };  // jumps the ship can make now ...
+		int                   total{ 0 };  // ... of the whole route
+		std::string           problem;     // short text for the prompt when no jump is possible right now ("" when one is): a refusal is never silent
+	};
+
+	// The same tests the game's star map applies, except that a route the ship can only fly part of is not refused: the check names the first
+	// leg it can't do (fuel runs out, a leg is longer than the range, or the route passes an unexplored system), and the legs before it are
+	// the part of the route the ship can fly now.
+	JumpPlan PlanJump(RE::TESObjectREFR* a_ship, const JumpTarget& a_target)
+	{
+		JumpPlan plan;
+		plan.total = static_cast<int>(a_target.legs.size());
+		plan.label = Upper(a_target.label);
+		if (a_target.legs.empty()) {
+			plan.problem = "NO ROUTE";
+			return plan;
+		}
+		const bool powerRequired = *reinterpret_cast<const std::uint8_t*>(REL::Offset(kGravDrivePowerRequired).address()) != 0;
+		if (powerRequired && GetGravDrivePower(a_ship) < 1) {
+			plan.problem = "NO POWER TO GRAV DRIVE";
+			return plan;
+		}
+		JumpCheckInfo info{};
+		const int     result = CheckLegs(a_ship, a_target.legs, info);
+		if (result == 0) {
+			plan.legs = a_target.legs;
+			plan.reach = plan.total;
+			return plan;
+		}
+		const int reach = info.failedLeg > 0 && info.failedLeg < plan.total ? info.failedLeg : 0;
+		if (reach > 0) {
+			std::vector<RouteLeg> head(a_target.legs.begin(), a_target.legs.begin() + reach);
+			JumpCheckInfo         headInfo{};
+			if (CheckLegs(a_ship, head, headInfo) == 0) {
+				plan.label = Upper(DestinationName(head.back().system));
+				plan.legs = std::move(head);
+				plan.reach = reach;
+				return plan;
+			}
+		}
+		switch (result) {
+		case 1: {
+			JumpCheckInfo firstInfo{};
+			CheckLegs(a_ship, { a_target.legs.front() }, firstInfo);  // the first jump alone: what it costs
+			plan.problem = std::format("NOT ENOUGH FUEL  NEED {:.0f}", std::ceil(firstInfo.fuelNeeded));
+			break;
+		}
+		case 2:
+			plan.problem = "OUT OF RANGE";
+			break;
+		case 3:
+			plan.problem = "UNEXPLORED SYSTEM AHEAD";
+			break;
+		default:
+			plan.problem = "JUMP NOT POSSIBLE";
+			break;
+		}
+		return plan;
+	}
+
+	// Game thread.
+	void TrySeatJump()
+	{
+		if (!IsGameplayReady() || IsBlockingMenuOpen()) {
+			return;
+		}
+		const char* why = "";
+		const auto  ship = GetHelmShip(true, &why);
+		if (!ship) {
+			REX::INFO("Seat jump: ignored, {}", why);
+			return;
+		}
+		const auto routeFlag = reinterpret_cast<std::uint8_t*>(REL::Offset(kRouteStartingFlag).address());
+		const auto bar = GetHudBar();
+		const auto target = bar ? ResolveJumpTarget(*bar) : std::nullopt;
+		if (!target) {
+			REX::INFO("Seat jump: ignored, nothing to jump to now (HUD prompts: {})", !bar ? "no fresh reading of the HUD" : bar->labels.empty() ? "none" : bar->labels);
+			return;
+		}
+		auto plan = PlanJump(ship, *target);
+		if (!plan.problem.empty()) {
+			REX::INFO("Seat jump: refused ({}) on the way to {}", plan.problem, target->label);
+			auto  legs = target->legs;  // the route the game reads must stay writable memory of its own
+			Route route{ static_cast<std::uint32_t>(legs.size()), static_cast<std::uint32_t>(legs.size()), legs.data() };
+			CheckJump(ship, route);  // logs the numbers (fuel, range, unexplored system)
+			HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");  // the same "can't" sound the game's HUD uses
+			Prompt::NotifyRefused();                               // and the prompt's own "click failed" animation
+			return;
+		}
+		auto legs = plan.legs;
+		if (plan.reach < plan.total) {
+			// The fuel runs out on the way: jump to the last system it reaches. The game's route builder plots the route to that system the
+			// way the star map would; the first part of the long route is the fallback.
+			REX::INFO("Seat jump: fuel {:.1f} covers {} of {} jump(s) to {}; going to {}", GetShipValue(ship, kShipValueC), plan.reach, plan.total, target->label, plan.label);
+			int           result = -1;
+			auto          direct = PlotRouteTo(plan.legs.back().system, result);
+			JumpCheckInfo info{};
+			if (result == 0 && !direct.empty() && CheckLegs(ship, direct, info) == 0) {
+				legs = std::move(direct);
+			} else {
+				REX::INFO("Seat jump: no direct route to {} (builder result {}); using the first {} leg(s) of the long route as they are", plan.label, result, plan.reach);
+			}
+		}
+		Route      route{ static_cast<std::uint32_t>(legs.size()), static_cast<std::uint32_t>(legs.size()), legs.data() };
+		const auto power = GetGravDrivePower(ship);
+
+		REX::INFO("Seat jump: executing the route to {} ({} leg(s), {}), grav drive power {}", plan.label, route.size,
+			target->mission ? "mission target" : "plotted course", power);
+		static REL::Relocation<void (*)(RE::TESObjectREFR*, Route*)> executeShipRoute{ REL::Offset(kExecuteShipRoute) };
+		g_seatJump = true;  // the arrival is not a panel jump along the remembered course
+		executeShipRoute(ship, &route);
+		REX::INFO("Seat jump: route executed (route flag {}, jump state {})", static_cast<int>(*routeFlag), GetShipValue(ship, kJumpStateValue));
+	}
+
+	// Input thread: hand over to the game thread.
+	void OnSeatJumpHold()
+	{
+		SFSE::GetTaskInterface()->AddTask([] {
+			if (!RunGuarded([](void*) { TrySeatJump(); }, nullptr, "seat jump")) {
+				REX::WARN("The seat jump faulted (logged above); it stays available for the next try");
+			}
+		});
+	}
+
+	// The tests above are cheap but the prompt asks 20 times a second: keep the answer for half a second.
+	JumpPlan CachedJumpPlan(RE::TESObjectREFR* a_ship, const JumpTarget& a_target)
+	{
+		struct Entry
+		{
+			std::uint32_t     destination{ 0 };
+			bool              mission{ false };
+			std::size_t       legs{ 0 };
+			Clock::time_point when{};
+			JumpPlan          plan;
+		};
+		static Entry cache;
+		if (cache.destination != a_target.destination || cache.mission != a_target.mission || cache.legs != a_target.legs.size() ||
+			Clock::now() - cache.when > std::chrono::milliseconds(500)) {
+			cache.destination = a_target.destination;
+			cache.mission = a_target.mission;
+			cache.legs = a_target.legs.size();
+			cache.when = Clock::now();
+			cache.plan = PlanJump(a_ship, a_target);
+		}
+		return cache.plan;
+	}
+
+	// --- The on-screen "HOLD [Y] GRAV JUMP" prompt ---
+	std::atomic_int  g_promptDebug{ 0 };  // harness only: 1 = always show, 2 = show as the mission jump
+	std::atomic_bool g_promptPending{ false };
+
+	std::atomic<std::int64_t> g_hudReadyAt{ 0 };   // steady-clock ticks: nothing is drawn into a HUD before this
+	std::atomic_bool          g_promptBroken{ false };
+	std::atomic_bool          g_hudResetRequested{ false };  // a HUD change: the UI thread drops what it knows about the old HUD (touching nothing in it)
+	std::atomic<std::int64_t> g_readHudUntil{ 0 };           // steady-clock ticks: the UI thread reads the HUD only while the player is at the helm
+
+	// Logs what the HUD has focused whenever that changes (a bounded number of lines), so a test can be read back from the log.
+	void NoteFocus(const HudUi::PromptBar& a_bar)
+	{
+		static int s_state = -1;  // 0 nothing focused, 1 the mission, 2 something else
+		static int s_lines = 0;
+		const int  state = a_bar.missionShown ? 1 : a_bar.targetFocused ? 2 : 0;
+		if (state != s_state && s_lines < 80) {
+			s_state = state;
+			++s_lines;
+			REX::INFO("Prompt focus: {} (HUD focused target index {}{}; game prompts: {})", state == 1 ? "the mission" : state == 2 ? "something else" : "nothing",
+				a_bar.infoTargetIndex, a_bar.targetKnown ? "" : ", not readable", a_bar.labels.empty() ? "none" : a_bar.labels);
+		}
+	}
+
+	// Logs when the prompt becomes shown or hidden, and why (a bounded number of lines), so "it vanished" can be explained from the log.
+	void NotePromptState(const Prompt::State& a_wanted, const std::string& a_why)
+	{
+		static std::string s_last = "?";
+		static int         s_lines = 0;
+		const std::string  now = a_wanted.show ? std::format("shown: {}{}", a_wanted.mission ? "mission target " : "plotted course ", a_wanted.problem.empty() ? a_wanted.target : a_wanted.problem)
+		                                       : std::format("hidden: {}", a_why.empty() ? "nothing to show" : a_why);
+		if (now != s_last && s_lines < 200) {
+			s_last = now;
+			++s_lines;
+			REX::INFO("Prompt {}", now);
+		}
+	}
+
+	// Game thread (a task every 50 ms): decides what the prompt should show from the game's state and the UI thread's last reading of the HUD.
+	// It never touches a HUD movie.
+	void PromptDecide()
+	{
+		Prompt::State wanted;
+		std::string   why;  // why nothing is shown, for the log
+		if (!g_promptDebug.load()) {
+			const char* helmWhy = "";
+			if (!IsGameplayReady()) {
+				why = "the game is not ready (loading, or the controls are locked)";
+			} else if (IsBlockingMenuOpen()) {
+				why = "a menu is open";
+			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
+				g_readHudUntil = (Clock::now() + std::chrono::milliseconds(600)).time_since_epoch().count();
+				if (const auto bar = GetHudBar()) {
+					NoteFocus(*bar);
+					if (const auto target = ResolveJumpTarget(*bar, &why)) {
+						const auto plan = CachedJumpPlan(ship, *target);
+						wanted.show = true;
+						wanted.mission = target->mission;
+						wanted.problem = plan.problem;
+						wanted.target = plan.label;
+						wanted.reach = plan.reach;
+						wanted.total = plan.total;
+					}
+				} else {
+					why = "no fresh reading of the HUD";
+				}
+			} else {
+				why = helmWhy;
+			}
+		}
+		NotePromptState(wanted, why);
+		std::scoped_lock lock{ g_hudShare };
+		g_promptWanted = std::move(wanted);
+	}
+
+	// The decision runs inside a safety net: if anything in it (or in the game code it calls) ever faults, the fault is logged with its
+	// address and the prompt switches itself off for the rest of the session instead of taking the game down.
+	void PromptDecideGuarded()
+	{
+		static auto         windowStart = Clock::now();
+		static std::int64_t windowRuns = 0;
+		static std::int64_t windowMicros = 0;
+		static std::int64_t windowWorst = 0;
+		static int          reports = 0;
+		if (!g_promptBroken) {
+			const auto began = Clock::now();
+			if (!RunGuarded([](void*) { PromptDecide(); }, nullptr, "prompt decision")) {
+				g_promptBroken = true;
+				std::scoped_lock lock{ g_hudShare };
+				g_promptWanted = {};
+				REX::WARN("The grav jump prompt is switched off for this session after a fault");
+			}
+			// What the decision costs the game thread (it runs every 50 ms): reported every minute, so the mod's cost is a number in the log.
+			const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count();
+			++windowRuns;
+			windowMicros += micros;
+			windowWorst = std::max<std::int64_t>(windowWorst, micros);
+			if (Clock::now() - windowStart > std::chrono::seconds(60) && reports < 30) {
+				REX::INFO("Prompt decision: {} runs in the last minute, {} us on average, {} us at worst", windowRuns, windowMicros / std::max<std::int64_t>(windowRuns, 1), windowWorst);
+				++reports;
+				windowStart = Clock::now();
+				windowRuns = windowMicros = windowWorst = 0;
+			}
+		}
+		g_promptPending = false;
+	}
+
+	// UI thread, once per frame (called from the hook in hudui, inside a fault guard): reads the HUD for the game thread and draws the prompt.
+	void PromptUiFrame()
+	{
+		if (g_hudResetRequested.exchange(false)) {
+			Prompt::Forget();  // the HUD it lived in is closing or new: nothing is touched in it, the leftover is swept later
+			HudUi::Detach();
+		}
+		if (g_promptBroken.load() || Clock::now().time_since_epoch().count() < g_hudReadyAt.load()) {
+			return;
+		}
+		static Clock::time_point s_last{};
+		const auto               now = Clock::now();
+		if (now - s_last < std::chrono::milliseconds(40)) {  // 25 readings a second are plenty
+			return;
+		}
+		s_last = now;
+
+		const bool       reading = g_promptDebug.load() != 0 || now.time_since_epoch().count() <= g_readHudUntil.load();  // not at the helm: leave the HUD alone
+		HudUi::PromptBar bar;
+		if (reading) {
+			bar = HudUi::ReadPromptBar();
+		}
+		Prompt::State state;
+		{
+			std::scoped_lock lock{ g_hudShare };
+			g_hudBar = bar;
+			g_hudBarAt = now;
+			state = g_promptWanted;
+		}
+		state.key = SeatInput::KeyLabel();
+		state.hold = SeatInput::HoldProgress();
+		if (const auto debug = g_promptDebug.load()) {  // harness only
+			static const auto start = Clock::now();
+			const auto        t = std::chrono::duration<float>(now - start).count();
+			state.show = bar.found;
+			state.mission = debug == 2;
+			state.target = "AKILA";
+			state.hold = std::min(1.0f, std::fmod(t, 4.0f) / 3.0f);  // cycles through the hold animation
+		}
+		state.barX = bar.x;
+		state.barY = bar.y;
+		Prompt::Update(state);
+	}
+
+	void StartPromptTicker()
+	{
+		std::thread([] {
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				if (!g_promptPending.exchange(true)) {
+					SFSE::GetTaskInterface()->AddTask(PromptDecideGuarded);
+				}
+			}
+		}).detach();
+	}
+
+	class MenuWatcher final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			// Never hold interface objects across a loading screen or a HUD change (standing up from the pilot seat swaps the HUD).
+			if ((a_event.opening && a_event.menuName == "LoadingMenu") || a_event.menuName == "SpaceshipHudMenu" || a_event.menuName == "HUDMenu") {
+				REX::INFO("HUD/loading change: {} {} -> prompt forgotten", a_event.menuName.c_str(), a_event.opening ? "opened" : "closed");  // breadcrumb for crash hunting
+				g_hudResetRequested = true;  // the UI thread drops its records (no call into the interface here: it is closing or just being built)
+				if (a_event.opening) {  // give a new HUD a moment to finish building before anything is drawn into it
+					g_hudReadyAt = (Clock::now() + std::chrono::milliseconds(1500)).time_since_epoch().count();
+				}
+			}
+			if (a_event.menuName != kStarMapMenu) {
+				return RE::BSEventNotifyControl::kContinue;
+			}
+			if (!a_event.opening) {
+				g_starMapOpen = false;
+				return RE::BSEventNotifyControl::kContinue;
+			}
+
+			g_starMapOpen = true;
+			const auto flag = GetFlag();
+			if (flag && flag->value == kRequestMapTravel) {
+				flag->value = 0.0f;
+				RunMapTravel();
+				return RE::BSEventNotifyControl::kContinue;
+			}
+
+			// A normal star map opening: keep track of the course the player sets.
+			std::thread([] {
+				while (g_starMapOpen) {
+					SFSE::GetTaskInterface()->AddTask(RememberCourse);
+					std::this_thread::sleep_for(kPollInterval);
+				}
+			}).detach();
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	MenuWatcher g_menuWatcher;
+
+	// Diagnostics: logs every grav jump stage the game reports for the player's ship.
+	class GravJumpWatcher final : public RE::BSTEventSink<RE::Spaceship::GravJumpEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::Spaceship::GravJumpEvent& a_event, RE::BSTEventSource<RE::Spaceship::GravJumpEvent>*) override
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (player && a_event.ship.get() == player->GetSpaceship(true)) {
+				const auto destination = a_event.destination.get();
+				REX::INFO("Grav jump event: state {} destination {}", a_event.state, destination ? destination->GetFormEditorID() : "none");
+				if (a_event.state == kGravJumpArrived && a_event.ship.get() == g_gravDrivePowerRestore.ship) {
+					RestoreGravDrivePower();
+				}
+				if (a_event.state == kGravJumpArrived && !g_seatJump.exchange(false)) {
+					AddRecentCourse(GetRememberedCourse(), "arrived");  // the panel's recent destinations: only for a jump along the remembered course
+				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	GravJumpWatcher g_gravJumpWatcher;
+
+	// --- Automated test harness --------------------------------------------------------------------------
+	// Development only: active when autotest\request.ini exists. Waits for a loaded game (the launcher loads
+	// the save), runs one scenario, reports to autotest\result.txt and closes the game, so experiments can run
+	// unattended. The request file is renamed when picked up, so a normal launch never runs a test.
+	const std::filesystem::path kAutotestDir{ R"(D:\Starfield_Mods\ShipLaunch\autotest)" };
+
+	struct AutotestConfig
+	{
+		std::string                        scenario{ "idle" };
+		std::vector<RouteLeg>              legs;
+		int                                settleSeconds{ 6 };
+		int                                durationSeconds{ 30 };
+		std::map<std::string, std::string> options;
+	};
+
+	std::optional<AutotestConfig> g_autotest;
+	std::mutex                    g_reportLock;
+
+	void Report(const std::string& a_line)
+	{
+		REX::INFO("[autotest] {}", a_line);
+		std::scoped_lock lock{ g_reportLock };
+		std::ofstream out(kAutotestDir / "result.txt", std::ios::app);
+		out << a_line << '\n';
+	}
+
+	std::optional<AutotestConfig> ReadAutotestRequest()
+	{
+		const auto request = kAutotestDir / "request.ini";
+		std::error_code ec;
+		if (!std::filesystem::exists(request, ec)) {
+			return std::nullopt;
+		}
+		AutotestConfig config;
+		std::ifstream in(request);
+		for (std::string line; std::getline(in, line);) {
+			const auto eq = line.find('=');
+			if (eq == std::string::npos || line.starts_with('#')) {
+				continue;
+			}
+			const auto key = line.substr(0, eq);
+			const auto value = line.substr(eq + 1);
+			if (key == "scenario") {
+				config.scenario = value;
+			} else if (key == "settle") {
+				config.settleSeconds = std::stoi(value);
+			} else if (key == "duration") {
+				config.durationSeconds = std::stoi(value);
+			} else if (key == "legs") {
+				std::stringstream legs(value);
+				for (std::string leg; std::getline(legs, leg, ',');) {
+					const auto colon = leg.find(':');
+					config.legs.push_back({ static_cast<std::uint32_t>(std::stoul(leg.substr(0, colon), nullptr, 16)),
+						static_cast<std::uint32_t>(std::stoul(leg.substr(colon + 1), nullptr, 16)) });
+				}
+			} else {
+				config.options[key] = value;
+			}
+		}
+		in.close();
+		std::filesystem::rename(request, kAutotestDir / "request.running", ec);
+		std::filesystem::remove(kAutotestDir / "result.txt", ec);
+		return config;
+	}
+
+	bool IsGameplayReady()
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ui = RE::UI::GetSingleton();
+		return player && player->parentCell && ui && !ui->IsMenuOpen("LoadingMenu") && !ui->IsMenuOpen("MainMenu");
+	}
+
+	// Runs a task on the game thread and waits for its result (or gives up after a timeout).
+	template <class T>
+	std::optional<T> OnGameThread(std::function<T()> a_task, std::chrono::milliseconds a_timeout = std::chrono::seconds(10))
+	{
+		auto promise = std::make_shared<std::promise<T>>();
+		auto future = promise->get_future();
+		SFSE::GetTaskInterface()->AddTask([promise, a_task] { promise->set_value(a_task()); });
+		if (future.wait_for(a_timeout) != std::future_status::ready) {
+			return std::nullopt;
+		}
+		return future.get();
+	}
+
+	std::string DescribePlayerPosition()
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return "no player";
+		}
+		const auto p = player->GetPosition();
+		return std::format("player pos ({:.2f}, {:.2f}, {:.2f})", p.x, p.y, p.z);
+	}
+
+	std::string DescribePlayerShip()
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetSpaceship(true) : nullptr;
+		if (!ship) {
+			return "player not in a ship";
+		}
+		const auto playerFlags = *reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(player) + 0x37C);
+		const auto shipCell = ship->parentCell;
+		const auto playerCell = player->parentCell;
+		return std::format("ship {:08X} {} in cell {} | player cell {} | in space {} | docked {} | pilot is player {} | player flags 37C={:08X}",
+			ship->GetFormID(), ship->GetFormEditorID(), shipCell ? shipCell->GetFormEditorID() : "none",
+			playerCell ? playerCell->GetFormEditorID() : "none", ship->IsInSpace(false), ship->IsSpaceshipDocked(),
+			ship->GetSpaceshipPilot() == player, playerFlags);
+	}
+
+	std::string DescribeRecentDestinations()
+	{
+		std::scoped_lock lock{ g_courseLock };
+		std::string text = std::format("{} recent:", g_recentCourses.size());
+		for (const auto& course : g_recentCourses) {
+			text += " " + DestinationName(course.back().destination) + ";";
+		}
+		return text;
+	}
+
+	// "equipname=<in-game name>": add that armor to the player and equip it (e.g. the PA test suit for animation tests).
+	std::string EquipArmorByName(const std::string& a_name)
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto data = RE::TESDataHandler::GetSingleton();
+		if (!player || !data) {
+			return "no player/data handler";
+		}
+		static REL::Relocation<void*> formType{ RE::RTTI::TESForm };
+		static REL::Relocation<void*> fullNameType{ RE::RTTI::TESFullName };
+		for (const auto& ptr : data->formArrays[std::to_underlying(RE::FormType::kARMO)].formArray) {
+			const auto form = ptr.get();
+			const auto fullName = form ? static_cast<RE::TESFullName*>(RE::RTDynamicCast(form, 0, formType.get(), fullNameType.get(), false)) : nullptr;
+			const auto name = fullName ? fullName->GetFullName() : nullptr;
+			if (!name || a_name != name) {
+				continue;
+			}
+			const auto object = static_cast<RE::TESBoundObject*>(form);
+			player->AddObjectToContainer(object, nullptr, 1, nullptr, RE::ITEM_TRANSFER_REASON::kNone);
+			const bool ok = RE::ActorEquipManager::GetSingleton()->EquipObject(player, RE::BGSObjectInstance(form, nullptr), nullptr, false, true, false, true, false);
+			return std::format("equipped {:08X} '{}': {}", form->GetFormID(), name, ok);
+		}
+		// fallback: editor ID (option value may also be an editor ID), plus a diagnostic of what the search saw
+		if (const auto byEditorID = RE::TESForm::LookupByEditorID(a_name)) {
+			const auto object = static_cast<RE::TESBoundObject*>(byEditorID);
+			player->AddObjectToContainer(object, nullptr, 1, nullptr, RE::ITEM_TRANSFER_REASON::kNone);
+			const bool ok = RE::ActorEquipManager::GetSingleton()->EquipObject(player, RE::BGSObjectInstance(byEditorID, nullptr), nullptr, false, true, false, true, false);
+			return std::format("equipped {:08X} by editor ID '{}': {}", byEditorID->GetFormID(), a_name, ok);
+		}
+		const auto& forms = data->formArrays[std::to_underlying(RE::FormType::kARMO)].formArray;
+		std::string sample;
+		for (std::uint32_t i = 0; i < forms.size() && i < 4; ++i) {
+			const auto form = forms[i].get();
+			const auto fullName = form ? static_cast<RE::TESFullName*>(RE::RTDynamicCast(form, 0, formType.get(), fullNameType.get(), false)) : nullptr;
+			sample += std::format(" [{:08X} type {} name '{}']", form ? form->GetFormID() : 0, form ? std::to_underlying(form->GetFormType()) : 0,
+				fullName && fullName->GetFullName() ? fullName->GetFullName() : "?");
+		}
+		return std::format("armor '{}' not found ({} forms in the ARMO array:{})", a_name, forms.size(), sample);
+	}
+
+	// --- trackbones diagnostics: every animation graph event the player receives + every graph variable ---
+	// (PA animation work 2026-10-27: compare vanilla vs our clips while moving with a weapon drawn.)
+	// Events: hook slot 1 (ProcessEvent) of the player's BSTEventSink<BSAnimationGraphEvent> vtable. The event layout
+	// isn't in CommonLibSF, so each 8-byte slot of the event is probed for a pool string (BSFixedString) and printed.
+	std::mutex g_graphEventLock;
+	std::vector<std::string> g_graphEvents;
+	std::atomic_bool g_graphEventCapture = false;
+	Clock::time_point g_graphEventStart;
+	using GraphEventFn = std::uint32_t(void*, const void*, void*);
+	GraphEventFn* g_originalGraphEvent = nullptr;
+
+	bool ReadPointer(std::uintptr_t a_address, std::uintptr_t& a_out)
+	{
+		__try {
+			a_out = *reinterpret_cast<const std::uintptr_t*>(a_address);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	// BSStringPool::Entry: flags at +14 (2 = external, real entry at +8), text right after the 0x18-byte header
+	bool ReadPoolString(std::uintptr_t a_entry, char* a_out, std::size_t a_size)
+	{
+		__try {
+			auto entry = a_entry;
+			for (int i = 0; i < 4 && entry && (*reinterpret_cast<const std::uint8_t*>(entry + 0x14) & 2); ++i) {
+				entry = *reinterpret_cast<const std::uintptr_t*>(entry + 8);
+			}
+			if (!entry) {
+				return false;
+			}
+			const auto text = reinterpret_cast<const char*>(entry + 0x18);
+			std::size_t n = 0;
+			for (; n + 1 < a_size && text[n]; ++n) {
+				if (text[n] < 0x20 || text[n] > 0x7E) {
+					return false;
+				}
+				a_out[n] = text[n];
+			}
+			a_out[n] = 0;
+			return n > 0 && text[n] == 0;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	std::uint32_t GraphEventHook(void* a_sink, const void* a_event, void* a_source)
+	{
+		if (g_graphEventCapture && a_event) {
+			std::string desc;
+			for (std::uintptr_t offset = 0; offset <= 0x20; offset += 8) {
+				std::uintptr_t value = 0;
+				char text[96];
+				if (ReadPointer(reinterpret_cast<std::uintptr_t>(a_event) + offset, value) && value > 0x10000 && ReadPoolString(value, text, sizeof(text))) {
+					desc += std::format(" +{:X}='{}'", offset, text);
+				}
+			}
+			const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - g_graphEventStart).count();
+			std::scoped_lock lock(g_graphEventLock);
+			g_graphEvents.push_back(std::format("EVENT {:.1f} sink {:p}{}", ms, a_sink, desc));
+		}
+		return g_originalGraphEvent(a_sink, a_event, a_source);
+	}
+
+	// game thread, player loaded
+	std::string InstallGraphEventHook()
+	{
+		if (g_originalGraphEvent) {
+			return "graph event hook already installed";
+		}
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return "graph event hook: no player";
+		}
+		const auto sink = static_cast<RE::BSTEventSink<RE::BSAnimationGraphEvent>*>(player);
+		const auto vtable = *reinterpret_cast<std::uintptr_t**>(sink);
+		g_originalGraphEvent = reinterpret_cast<GraphEventFn*>(vtable[1]);
+		const auto hook = reinterpret_cast<std::uintptr_t>(&GraphEventHook);
+		const bool ok = REL::WriteSafe(&vtable[1], &hook, sizeof(hook));
+		return std::format("graph event hook on vtable {:p} slot 1: {}", static_cast<void*>(vtable), ok);
+	}
+
+	std::vector<std::string> DrainGraphEvents()
+	{
+		std::scoped_lock lock(g_graphEventLock);
+		return std::exchange(g_graphEvents, {});
+	}
+
+	// Graph variable names from autotest\graphvars.txt (made by anim_native\agxvars.py from the game's .agx graphs).
+	// Each is read as float, else int, else bool; only names the player's graph knows are kept after the first read.
+	// Returns the changed ones as "name=value ..." (all of them on the first call).
+	std::string SampleGraphVars(std::map<std::string, std::string>& a_last)
+	{
+		static std::vector<std::string> names;
+		static bool loaded = false;
+		if (!loaded) {
+			loaded = true;
+			std::ifstream in(kAutotestDir / "graphvars.txt");
+			for (std::string line; std::getline(in, line);) {
+				if (!line.empty()) {
+					names.push_back(line);
+				}
+			}
+		}
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return {};
+		}
+		std::string changed;
+		for (const auto& name : names) {
+			const RE::BSFixedString var(name.c_str());
+			float f = 0.0f;
+			std::int32_t i = 0;
+			bool b = false;
+			std::string value;
+			if (player->GetGraphVariableImplFloat(var, f)) {
+				value = std::format("{:.3f}", f);
+			} else if (player->GetGraphVariableImplInt(var, i)) {
+				value = std::format("i{}", i);
+			} else if (player->GetGraphVariableImplBool(var, b)) {
+				value = b ? "T" : "F";
+			} else {
+				continue;
+			}
+			auto& last = a_last[name];
+			if (last != value) {
+				last = value;
+				changed += std::format(" {}={}", name, value);
+			}
+		}
+		return changed;
+	}
+
+	// Animation clip loads through the animation resource DB BShkbHkxDB (RE 2026-10-27): 22B4150(entry, ?, args, ?)
+	// creates the clip object for args+0x10 (pooled path) and stores it at entry+0x20 (null = failed). Called from
+	// 22B433B and 22B40A1. Every load of a path containing "griprifle" is appended to autotest\hkx.txt.
+	using HkxCreate_t = void(void*, void*, void*, void*);
+	std::uintptr_t g_originalHkxCreate[2]{};
+	std::mutex g_hkxLock;
+	const auto g_hkxStart = Clock::now();
+
+	void LogHkxCreate(void* a_entry, void* a_args)
+	{
+		std::uintptr_t pathEntry = 0, object = 0;
+		char path[300]{};
+		if (!a_args || !ReadPointer(reinterpret_cast<std::uintptr_t>(a_args) + 0x10, pathEntry) || !pathEntry ||
+			!ReadPoolString(pathEntry, path, sizeof(path))) {
+			return;
+		}
+		std::string_view view(path);
+		if (view.find("griprifle") == std::string_view::npos && view.find("GripRifle") == std::string_view::npos) {
+			return;
+		}
+		ReadPointer(reinterpret_cast<std::uintptr_t>(a_entry) + 0x20, object);
+		const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - g_hkxStart).count();
+		std::scoped_lock lock(g_hkxLock);
+		std::ofstream(kAutotestDir / "hkx.txt", std::ios::app) << std::format("HKX {:.0f} {} {}\n", ms, object ? "ok  " : "FAIL", path);
+	}
+
+	template <int I>
+	void HkxCreateHook(void* a_entry, void* a_2, void* a_args, void* a_4)
+	{
+		reinterpret_cast<HkxCreate_t*>(g_originalHkxCreate[I])(a_entry, a_2, a_args, a_4);
+		LogHkxCreate(a_entry, a_args);
+	}
+
+	void InstallHkxHooks()
+	{
+		g_originalHkxCreate[0] = REL::GetTrampoline().write_call<5>(REL::Offset(0x22B433B).address(), &HkxCreateHook<0>);
+		g_originalHkxCreate[1] = REL::GetTrampoline().write_call<5>(REL::Offset(0x22B40A1).address(), &HkxCreateHook<1>);
+		REX::INFO("HKX load logging installed");
+	}
+
+	// Movement mode of the player (RE 2026-10-27 from the ToggleMotionDriven console handler C6EDE0):
+	// actor+0x240 = movement controller (refcounted), controller+0x48 = component, 688B60(component, 5F9D868) =
+	// IMovementMotionDrivenControl, vfunc[1] = IsMotionDriven. MovementControllerNPC::SetMotionDriven 2738EF0 /
+	// SetAnimationDriven 2738F80 take the controller. Returns 1 motion-driven, 0 animation-driven, -1 unknown.
+	void* GetPlayerMovementController()
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		std::uintptr_t ctrl = 0;
+		return player && ReadPointer(reinterpret_cast<std::uintptr_t>(player) + 0x240, ctrl) ? reinterpret_cast<void*>(ctrl) : nullptr;
+	}
+
+	int GetPlayerMotionDriven()
+	{
+		const auto ctrl = GetPlayerMovementController();
+		std::uintptr_t component = 0;
+		if (!ctrl || !ReadPointer(reinterpret_cast<std::uintptr_t>(ctrl) + 0x48, component) || !component) {
+			return -1;
+		}
+		using query_t = void*(void*, void*);
+		static REL::Relocation<query_t*> query{ REL::Offset(0x688B60) };
+		static REL::Relocation<void*> interfaceId{ REL::Offset(0x5F9D868) };
+		const auto control = query(reinterpret_cast<void*>(component), interfaceId.get());
+		if (!control) {
+			return -1;
+		}
+		using isMotion_t = bool(void*);
+		const auto vtable = *reinterpret_cast<isMotion_t***>(control);
+		return vtable[1](control) ? 1 : 0;
+	}
+
+	std::string SetPlayerMovementMode(const std::string& a_mode)
+	{
+		const auto ctrl = GetPlayerMovementController();
+		if (!ctrl) {
+			return "motion: no movement controller";
+		}
+		using set_t = void(void*);
+		static REL::Relocation<set_t*> setMotion{ REL::Offset(0x2738EF0) };
+		static REL::Relocation<set_t*> setAnimation{ REL::Offset(0x2738F80) };
+		(a_mode == "motion" ? setMotion : setAnimation)(ctrl);
+		return std::format("motion: set {} -> md={}", a_mode, GetPlayerMotionDriven());
+	}
+
+	// "trackbones=<seconds>": log the player's rendered foot/hip node positions every 33 ms (animation tests: real
+	// in-game cadence and stride of the PA locomotion clips). One line per sample: t, player xyz, L_Foot, R_Foot, C_Hips.
+	std::string SampleBones()
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return "no player";
+		}
+		RE::NiAVObject* root = nullptr;
+		{
+			auto data = player->loadedData.LockRead();
+			root = *data ? (*data)->data3D.get() : nullptr;
+		}
+		if (!root) {
+			return "no 3D";
+		}
+		const auto p = player->GetPosition();
+		// (TESObjectREFR::GetScale has no Address Library ID for 1.16.244 -> error box + plugin stop; don't use it)
+		// the two nodes the game's SetScale (B38130) writes for the player: player[0x1BD] and B3C1C0(player)
+		std::string scaleNodes;
+		{
+			std::uintptr_t node1 = 0;
+			ReadPointer(reinterpret_cast<std::uintptr_t>(player) + 0x1BD * 8, node1);
+			using get3rd_t = void**(void*, void**);
+			static REL::Relocation<get3rd_t*> get3rd{ REL::Offset(0xB3C1C0) };
+			void* holder = nullptr;
+			const auto node2 = *get3rd(player, &holder);
+			for (const auto [name, node] : { std::pair{ "n1BD", reinterpret_cast<RE::NiAVObject*>(node1) }, std::pair{ "n3rd", static_cast<RE::NiAVObject*>(node2) } }) {
+				scaleNodes += node ? std::format(" {} {:p} {:.3f}/{:.3f}", name, static_cast<void*>(node), node->local.scale, node->world.scale) : std::format(" {} none", name);
+			}
+		}
+		std::string line = std::format("pos {:.3f} {:.3f} {:.3f} | scale root {:p} {:.3f} local {:.3f}{} md={}", p.x, p.y, p.z, static_cast<void*>(root),
+			root->world.scale, root->local.scale, scaleNodes, GetPlayerMotionDriven());
+		for (const auto name : { "L_Foot", "R_Foot", "C_Hips", "L_Thigh", "L_Calf", "R_Thigh", "R_Calf", "C_Head" }) {
+			const auto node = root->GetObjectByName(RE::BSFixedString(name));
+			if (!node) {
+				line += std::format(" | {} missing", name);
+				continue;
+			}
+			const auto& t = node->world.translate;
+			line += std::format(" | {} {:.3f} {:.3f} {:.3f}", name, t.x, t.y, t.z);
+		}
+		// graph variables the locomotion graphs read (biped_relaxedlocomotion / biped_idlelocomotion .agx)
+		line += " | vars";
+		for (const auto name : { "Speed", "Direction", "DirectionSmoothed", "CurrentSpeed", "LookHeading", "CameraYawSpeed", "PlaybackSpeedMult" }) {
+			float value = 0.0f;
+			const bool ok = player->GetGraphVariableImplFloat(RE::BSFixedString(name), value);
+			line += ok ? std::format(" {}={:.3f}", name, value) : std::format(" {}=?", name);
+		}
+		return line;
+	}
+
+	// Dense sampling: a helper thread queues the next game-thread sample 2 ms after the previous one ran (a task that
+	// re-queued itself ran again in the same pass and froze the game). Several samples can land in one frame;
+	// the analysis keeps the first sample of each new pose. The game-thread time of each sample is logged.
+	void StartBoneTracking(int a_seconds, std::filesystem::path a_file = {})
+	{
+		std::thread([a_seconds, a_file] {
+			const auto start = Clock::now();
+			std::vector<std::string> lines;
+			std::ofstream out;
+			if (!a_file.empty()) {
+				out.open(a_file);    // written as it goes (a play session may end any time); same pose = same frame, skipped
+			}
+			std::string lastSample;
+			std::size_t written = 0;
+			std::map<std::string, std::string> lastVars;
+			const auto hookResult = OnGameThread<std::string>(InstallGraphEventHook, std::chrono::seconds(5)).value_or("graph event hook: game thread unresponsive");
+			if (out.is_open()) {
+				REX::INFO("{}", hookResult);
+			} else {
+				Report(hookResult);
+			}
+			g_graphEventStart = start;
+			g_graphEventCapture = true;
+			const auto emit = [&](const std::string& a_line) {
+				if (out.is_open()) {
+					out << a_line << '\n';
+				} else {
+					lines.push_back(a_line);
+				}
+			};
+			while (Clock::now() - start < std::chrono::seconds(a_seconds)) {
+				auto sample = OnGameThread<std::tuple<double, std::string, std::string>>([start, &lastVars] {
+					const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+					return std::make_tuple(us / 1000.0, SampleBones(), SampleGraphVars(lastVars));
+				}, std::chrono::seconds(1));
+				if (sample) {
+					const auto& [ms, bones, vars] = *sample;
+					if (!out.is_open() || bones != lastSample) {
+						emit(std::format("BONES {:.1f} {}", ms, bones));
+						lastSample = bones;
+					}
+					if (!vars.empty()) {
+						emit(std::format("VARS {:.1f}{}", ms, vars));
+					}
+				}
+				for (const auto& event : DrainGraphEvents()) {
+					emit(event);
+				}
+				if (out.is_open() && ++written % 200 == 0) {
+					out.flush();
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+			g_graphEventCapture = false;
+			for (const auto& line : lines) {
+				Report(line);
+			}
+			if (out.is_open()) {
+				REX::INFO("Recording finished: {} ({} frames)", a_file.string(), written);
+			}
+		}).detach();
+	}
+
+	// Recording during normal play (not an autotest): while autotest\record.ini exists ("seconds=<n>", default 180),
+	// the first loaded game of each launch records bones + graph variables for that long into autotest\record_<HHMMSS>.txt.
+	void StartPlayRecording()
+	{
+		const auto request = kAutotestDir / "record.ini";
+		std::error_code ec;
+		if (!std::filesystem::exists(request, ec)) {
+			return;
+		}
+		int seconds = 180;
+		std::ifstream in(request);
+		for (std::string line; std::getline(in, line);) {
+			if (line.starts_with("seconds=")) {
+				seconds = std::stoi(line.substr(8));
+			}
+		}
+		std::thread([seconds] {
+			while (!OnGameThread<bool>(IsGameplayReady, std::chrono::seconds(5)).value_or(false)) {
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+			}
+			const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+			std::tm local{};
+			localtime_s(&local, &now);
+			char name[32];
+			std::strftime(name, sizeof(name), "record_%H%M%S.txt", &local);
+			REX::INFO("Recording {} s of play into {}", seconds, name);
+			StartBoneTracking(seconds, kAutotestDir / name);
+		}).detach();
+	}
+
+	// Player render scale (RE 2026-10-27, hardware watchpoint): PlayerCharacter vfunc 407 (1A2BDB0) rebuilds the
+	// player's 3D root local transform every frame and hard-codes the scale: at 1A2C965
+	// "41 C7 47 7C 00 00 80 3F" = mov dword ptr [r15+7Ch], 1.0f. Patching that constant scales only how the player is
+	// drawn (no speed/collision change). Bytes are verified before writing.
+	std::string SetPlayerRenderScale(float a_scale)
+	{
+		const auto instruction = REL::Offset(0x1A2C965).address();
+		constexpr std::uint8_t expected[4]{ 0x41, 0xC7, 0x47, 0x7C };
+		if (std::memcmp(reinterpret_cast<const void*>(instruction), expected, 4) != 0) {
+			return "renderscale: unexpected bytes at 1A2C965, not patched";
+		}
+		REL::WriteSafe(instruction + 4, &a_scale, sizeof(a_scale));
+		return std::format("renderscale: player root scale constant = {:.3f}", a_scale);
+	}
+
+	// Normal play: follow the PA_PowerArmor global PA_RenderScale (set by PA_HeavyQuestScript: 1.15 while the X-01 is
+	// worn, else 1.0) and patch the constant whenever it changes. Does nothing if the global doesn't exist.
+	void StartRenderScaleSync()
+	{
+		std::thread([] {
+			float applied = 1.0f;
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				const auto wanted = OnGameThread<float>([] {
+					static const auto global = RE::TESForm::LookupByEditorID<RE::TESGlobal>("PA_RenderScale");
+					return global && global->value > 0.1f && global->value < 5.0f ? global->value : 1.0f;
+				}, std::chrono::seconds(2)).value_or(applied);
+				if (wanted != applied) {
+					REX::INFO("{}", SetPlayerRenderScale(wanted));
+					applied = wanted;
+				}
+			}
+		}).detach();
+	}
+
+	// Autotest: while a run is active, autotest\reload.flag (content = a save file name, e.g. TRVTest_Frost) makes the
+	// game load exactly that save (animation cache test: does a load pick up swapped clip files?). Only a save whose
+	// file name starts with the given text is loaded; nothing happens if there is no match.
+	std::string QueueReloadOfSave(const std::string& a_name)
+	{
+		const auto manager = RE::BGSSaveLoadManager::GetSingleton();
+		if (!manager || !manager->IsSaveGameListBuilt()) {
+			return "reload: save list not built";
+		}
+		for (const auto entry : manager->saveGameList) {
+			const auto file = entry ? entry->GetFileName() : nullptr;
+			if (file && !_strnicmp(file, a_name.c_str(), a_name.size())) {
+				manager->QueueLoadGame(entry);
+				return std::format("reload: queued load of '{}'", file);
+			}
+		}
+		return std::format("reload: no save starting with '{}'", a_name);
+	}
+
+	void StartReloadWatcher()
+	{
+		std::thread([] {
+			const auto flag = kAutotestDir / "reload.flag";
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
+				std::error_code ec;
+				if (!std::filesystem::exists(flag, ec)) {
+					continue;
+				}
+				std::string name;
+				std::getline(std::ifstream(flag), name);
+				std::filesystem::remove(flag, ec);
+				Report(OnGameThread<std::string>([name] { return QueueReloadOfSave(name); }, std::chrono::seconds(5)).value_or("reload: game thread unresponsive"));
+			}
+		}).detach();
+		// autotest\watchscale.flag (milliseconds): hardware write watch on the player's 3D root scale (watch.cpp)
+		std::thread([] {
+			const auto flag = kAutotestDir / "watchscale.flag";
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				std::error_code ec;
+				if (!std::filesystem::exists(flag, ec)) {
+					continue;
+				}
+				std::string value;
+				std::getline(std::ifstream(flag), value);
+				std::filesystem::remove(flag, ec);
+				const auto address = OnGameThread<std::uintptr_t>([] {
+					const auto player = RE::PlayerCharacter::GetSingleton();
+					if (!player) {
+						return std::uintptr_t{ 0 };
+					}
+					auto data = player->loadedData.LockRead();
+					const auto root = *data ? (*data)->data3D.get() : nullptr;
+					return root ? reinterpret_cast<std::uintptr_t>(&root->local.scale) : std::uintptr_t{ 0 };
+				}, std::chrono::seconds(5)).value_or(0);
+				Report(address ? WatchWrites(address, std::stoi(value)) : "watch: no player root");
+			}
+		}).detach();
+		// autotest/renderscale.flag (a number): patch the player's per-frame root scale constant
+		std::thread([] {
+			const auto flag = kAutotestDir / "renderscale.flag";
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				std::error_code ec;
+				if (!std::filesystem::exists(flag, ec)) {
+					continue;
+				}
+				std::string value;
+				std::getline(std::ifstream(flag), value);
+				std::filesystem::remove(flag, ec);
+				Report(SetPlayerRenderScale(std::stof(value)));
+			}
+		}).detach();
+		// autotest\setscale.flag (a number): call the game's SetScale (B38130) on the player now
+		std::thread([] {
+			const auto flag = kAutotestDir / "setscale.flag";
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				std::error_code ec;
+				if (!std::filesystem::exists(flag, ec)) {
+					continue;
+				}
+				std::string value;
+				std::getline(std::ifstream(flag), value);
+				std::filesystem::remove(flag, ec);
+				Report(OnGameThread<std::string>([value] {
+					using setScale_t = void(void*, float);
+					static REL::Relocation<setScale_t*> setScale{ REL::Offset(0xB38130) };
+					setScale(RE::PlayerCharacter::GetSingleton(), std::stof(value));
+					return std::format("setscale flag: {} applied", value);
+				}, std::chrono::seconds(5)).value_or("setscale: game thread unresponsive"));
+			}
+		}).detach();
+		// autotest\motion.flag ("motion" or "anim"): switch the player's movement mode
+		std::thread([] {
+			const auto flag = kAutotestDir / "motion.flag";
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				std::error_code ec;
+				if (!std::filesystem::exists(flag, ec)) {
+					continue;
+				}
+				std::string mode;
+				std::getline(std::ifstream(flag), mode);
+				std::filesystem::remove(flag, ec);
+				Report(OnGameThread<std::string>([mode] { return SetPlayerMovementMode(mode); }, std::chrono::seconds(5)).value_or("motion: game thread unresponsive"));
+			}
+		}).detach();
+	}
+
+	// Size experiment (2026-10-27): keep the player's 3D root node at a given local scale (the game's own SetScale on the
+	// player only changes movement speed). Set from the game thread every few ms for <seconds>.
+	void StartRootScale(float a_scale, int a_seconds)
+	{
+		std::thread([a_scale, a_seconds] {
+			const auto start = Clock::now();
+			while (Clock::now() - start < std::chrono::seconds(a_seconds)) {
+				OnGameThread<bool>([a_scale] {
+					const auto player = RE::PlayerCharacter::GetSingleton();
+					if (!player) {
+						return false;
+					}
+					auto data = player->loadedData.LockRead();
+					if (const auto root = *data ? (*data)->data3D.get() : nullptr) {
+						root->local.scale = a_scale;
+					}
+					return true;
+				}, std::chrono::seconds(1));
+				std::this_thread::sleep_for(std::chrono::milliseconds(3));
+			}
+		}).detach();
+	}
+
+	// Size experiment 2 (RE 2026-10-27, CD66E0 = base scale): actor base scale = race height * character height, the
+	// character height coming from the appearance block 533EC0(ref+0xC8) floats +0x12C (min) / +0x130 (max) when it
+	// exists (the player's chargen data), else NPC base +0x35C/+0x360. B380B0(ref) = ref scale (u16 ref+0xD0 * 0.01) * base.
+	std::string ScalePlayerHeight(float a_factor)
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return "height: no player";
+		}
+		using getAppearance_t = void(void*, void**);
+		static REL::Relocation<getAppearance_t*> getAppearance{ REL::Offset(0x533EC0) };
+		using getScale_t = float(void*);
+		static REL::Relocation<getScale_t*> getScale{ REL::Offset(0xB380B0) };
+		std::uintptr_t source = 0;
+		ReadPointer(reinterpret_cast<std::uintptr_t>(player) + 0xC8, source);
+		void* appearance = nullptr;
+		if (source) {
+			getAppearance(reinterpret_cast<void*>(source), &appearance);
+		}
+		const float before = getScale(player);
+		std::uintptr_t base = 0;
+		ReadPointer(reinterpret_cast<std::uintptr_t>(player) + 0x98, base);
+		// no appearance block: the base NPC record's height min/max (+0x35C/+0x360) are used
+		auto heights = appearance ? reinterpret_cast<float*>(reinterpret_cast<std::uintptr_t>(appearance) + 0x12C)
+		                          : (base ? reinterpret_cast<float*>(base + 0x35C) : nullptr);
+		if (!heights) {
+			return std::format("height: no appearance block and no base form (scale {:.3f})", before);
+		}
+		const float h0 = heights[0], h1 = heights[1];
+		heights[0] = h0 * a_factor;
+		heights[1] = h1 * a_factor;
+		return std::format("height: {} {:.3f}/{:.3f} -> {:.3f}/{:.3f}, GetScale {:.3f} -> {:.3f}", appearance ? "appearance" : "base NPC",
+			h0, h1, heights[0], heights[1], before, getScale(player));
+	}
+
+	void RunAutotestScenario(const AutotestConfig& a_config)
+	{
+		StartReloadWatcher();
+		if (const auto it = a_config.options.find("heightscale"); it != a_config.options.end()) {
+			Report(ScalePlayerHeight(std::stof(it->second)));
+		}
+		if (const auto it = a_config.options.find("setscale"); it != a_config.options.end()) {
+			// the game's own TESObjectREFR::SetScale (B38130): ref scale + scale of the player's 1st/3rd person roots
+			using setScale_t = void(void*, float);
+			static REL::Relocation<setScale_t*> setScale{ REL::Offset(0xB38130) };
+			setScale(RE::PlayerCharacter::GetSingleton(), std::stof(it->second));
+			Report(std::format("setscale {} called", it->second));
+		}
+		if (const auto it = a_config.options.find("rootscale"); it != a_config.options.end()) {
+			StartRootScale(std::stof(it->second), a_config.durationSeconds);
+			Report(std::format("rootscale {} for {} s", it->second, a_config.durationSeconds));
+		}
+		if (const auto it = a_config.options.find("trackbones"); it != a_config.options.end()) {
+			// trackfile=1: write to autotest\track.txt as it goes (survives a save reload / early exit)
+			const bool toFile = a_config.options.contains("trackfile");
+			StartBoneTracking(std::stoi(it->second), toFile ? kAutotestDir / "track.txt" : std::filesystem::path{});
+		}
+		g_autotestScenarioStarted = true;
+		if (const auto it = a_config.options.find("equipname"); it != a_config.options.end()) {
+			Report(EquipArmorByName(it->second));
+		}
+		Report(std::format("scenario {} | {}", a_config.scenario, DescribePlayerShip()));
+		Report(DescribeRecentDestinations());
+		Report(DescribePlayerPosition());
+		// "global.<EditorID>=<value>" options set game globals (e.g. another mod's debug switches).
+		for (const auto& [key, value] : a_config.options) {
+			if (key.starts_with("global.")) {
+				const auto global = RE::TESForm::LookupByEditorID<RE::TESGlobal>(key.substr(7));
+				if (global) {
+					global->value = std::stof(value);
+				}
+				Report(std::format("set {} = {} ({})", key.substr(7), value, global ? "ok" : "NOT FOUND"));
+			}
+		}
+		if (a_config.scenario == "jump") {
+			// The test course is given before the save loads, so a panel request resumed from the save
+			// already starts the jump through the real panel path; only start it here if that didn't happen.
+			if (g_panelJumpShip) {
+				Report("jump already started by the panel script");
+			} else {
+				Report(std::format("StartGravJump -> {}", StartGravJump()));
+			}
+		} else if (a_config.scenario == "known") {
+			// RE check: the grav jump check's per-system test 2334A80(systemID) (galaxy knowledge manager).
+			using func_t = bool(std::uint32_t);
+			static REL::Relocation<func_t*> systemCheck{ REL::Offset(0x2334A80) };
+			for (const auto& leg : a_config.legs) {
+				Report(std::format("system {:08X} {}: 2334A80 -> {}", leg.system, DestinationName(leg.system), systemCheck(leg.system)));
+			}
+		} else if (a_config.scenario == "hud") {
+			// RE: dump the ship HUD's display tree every 3 s (autotest\hud_dump_<n>.txt) to find the prompts and their positions.
+			std::thread([seconds = a_config.durationSeconds] {
+				for (int n = 0; n * 3 < seconds; ++n) {
+					const auto text = OnGameThread<std::string>([] { return HudUi::DumpTree(9, 2500); }, std::chrono::seconds(5)).value_or("game thread unresponsive\n");
+					std::ofstream(kAutotestDir / std::format("hud_dump_{}.txt", n), std::ios::trunc) << text;
+					std::this_thread::sleep_for(std::chrono::seconds(3));
+				}
+			}).detach();
+			Report("hud scenario: dumping the HUD tree every 3 s");
+		} else if (a_config.scenario == "probe") {
+			for (int i = 0; i < 2; ++i) {   // the second pass shows whether creating the objects changed anything
+				std::istringstream lines(HudUi::ProbeButtonClass());
+				for (std::string line; std::getline(lines, line);) {
+					Report(std::format("probe: {}", line));
+				}
+			}
+		} else if (a_config.scenario == "quest") {
+			// RE check of the mission-target route: what the HUD prompts say, the quest's first target, the route the game's builder gives.
+			const auto bar = HudUi::ReadPromptBar();
+			Report(std::format("prompt bar: found {} at ({:.0f}, {:.0f}) {:.0f}x{:.0f}, {} visible button(s) [{}], mission prompt {}", bar.found, bar.x, bar.y,
+				bar.width, bar.height, bar.visibleButtons, bar.labels, bar.missionShown));
+			const auto destination = GetActiveQuestDestination();
+			Report(std::format("active quest destination {:08X} ({})", destination, destination ? DestinationName(destination) : "none"));
+			if (destination) {
+				int  result = -1;
+				auto legs = PlotRouteTo(destination, result);
+				Report(std::format("route builder result {} with {} leg(s)", result, legs.size()));
+				for (const auto& leg : legs) {
+					Report(std::format("  leg system {:08X} ({}) -> {:08X} ({})", leg.system, DestinationName(leg.system), leg.destination, DestinationName(leg.destination)));
+				}
+				if (const auto ship = GetHelmShip(false, nullptr); ship && !legs.empty()) {
+					Route route{ static_cast<std::uint32_t>(legs.size()), static_cast<std::uint32_t>(legs.size()), legs.data() };
+					JumpCheckInfo info{};
+					static REL::Relocation<int(RE::TESObjectREFR*, Route*, JumpCheckInfo*, std::int32_t, bool, bool)> check{ REL::Offset(kCheckGravJump) };
+					Report(std::format("CheckGravJump -> {} (fuel needed {:.1f}, distance {:.2f})", check(ship, &route, &info, 0, false, false), info.fuelNeeded, info.distance));
+				}
+			}
+		} else if (a_config.scenario == "prompt") {
+			const auto it = a_config.options.find("mission");
+			g_promptDebug = it != a_config.options.end() && it->second == "1" ? 2 : 1;
+			Report(std::format("prompt scenario: forcing the prompt (mission {})", g_promptDebug == 2));
+		} else if (a_config.scenario == "seat") {
+			Report(std::format("seat scenario: TrySeatJump (course {} leg(s))", GetRememberedCourse().size()));
+			TrySeatJump();
+		} else if (a_config.scenario == "pick") {
+			// Exactly what the panel does after "Grav jump to" -> destination button <choice>.
+			const auto choice = GetOurForm<RE::TESGlobal>(kDestinationChoiceID);
+			const auto it = a_config.options.find("choice");
+			if (choice && it != a_config.options.end()) {
+				choice->value = std::stof(it->second);
+			}
+			if (const auto flag = GetFlag()) {
+				flag->value = kRequestGravJump;
+			}
+			Report(std::format("panel request: destination button {}", it != a_config.options.end() ? it->second : "none"));
+		}
+	}
+
+	void RunAutotest()
+	{
+		std::thread([] {
+			const auto& config = *g_autotest;
+			const auto start = Clock::now();
+			Report(std::format("autotest started: scenario {}", config.scenario));
+			while (true) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
+				if (Clock::now() - start > std::chrono::minutes(4)) {
+					Report("RESULT timeout waiting for a loaded game");
+					std::_Exit(0);
+				}
+				if (OnGameThread<bool>(IsGameplayReady, std::chrono::seconds(5)).value_or(false)) {
+					break;
+				}
+			}
+			Report(std::format("game ready after {}s", std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count()));
+			std::this_thread::sleep_for(std::chrono::seconds(config.settleSeconds));
+			OnGameThread<bool>([] { RunAutotestScenario(*g_autotest); return true; });
+			std::this_thread::sleep_for(std::chrono::seconds(config.durationSeconds));
+			Report(std::format("final: {}", OnGameThread<std::string>(DescribePlayerShip).value_or("game thread unresponsive")));
+			Report(std::format("final destinations: {}", OnGameThread<std::string>(DescribeRecentDestinations).value_or("?")));
+			Report(std::format("final {}", OnGameThread<std::string>(DescribePlayerPosition).value_or("?")));
+			Report("RESULT finished");
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			std::_Exit(0);
+		}).detach();
+	}
+
+	void OnMessage(SFSE::MessagingInterface::Message* a_message)
+	{
+		if (a_message->type == SFSE::MessagingInterface::kPostDataLoad) {
+			RE::UI::GetSingleton()->RegisterSink<RE::MenuOpenCloseEvent>(&g_menuWatcher);
+			RE::Spaceship::GravJumpEvent::GetEventSource()->RegisterSink(&g_gravJumpWatcher);
+			StartRenderScaleSync();
+			LoadNames();
+			LoadDestinations();
+			RefreshDestinationMenu();
+			WatchForGravJumpRequests();
+			SeatInput::Start(OnSeatJumpHold);
+			HudUi::InstallUiThreadHook(PromptUiFrame);  // everything that touches the HUD runs there (see the hand-off above)
+			StartPromptTicker();
+			REX::INFO("Watching for the star map and panel requests; flag global {}", GetFlag() ? "found" : "NOT FOUND");
+			if (!g_autotest) {
+				StartPlayRecording();
+			}
+			if (g_autotest) {
+				if (!g_autotest->legs.empty()) {
+					std::scoped_lock lock{ g_courseLock };
+					g_rememberedCourse = g_autotest->legs;
+				}
+				RunAutotest();
+			}
+		}
+	}
+}
+
+SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
+{
+	SFSE::Init(a_sfse, { .trampoline = true, .trampolineSize = 256 });
+
+	const auto gameVersion = REX::FModule::GetExecutingModule().GetFileVersion();
+	if (gameVersion != kSupportedGame) {
+		REX::WARN("Game version {} is not supported (needs {}); the launch panel will only open the star map", gameVersion.string(), kSupportedGame.string());
+		return true;
+	}
+	std::error_code hkxEc;
+	if (std::filesystem::exists(kAutotestDir / "hkxlog.on", hkxEc)) {
+		InstallHkxHooks();
+	}
+
+	g_autotest = ReadAutotestRequest();
+	g_autotestActive = g_autotest.has_value();
+	if (g_autotest) {
+		REX::INFO("Autotest request found: scenario {}", g_autotest->scenario);
+	}
+	g_gravJumpAvailable = InstallJumpCompletionHook();
+	SFSE::GetMessagingInterface()->RegisterListener(OnMessage);
+	REX::INFO("Ship Launch panel helper loaded (grav jump {})", g_gravJumpAvailable ? "available" : "unavailable");
+	return true;
+}
