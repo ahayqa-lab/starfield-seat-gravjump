@@ -28,7 +28,7 @@ namespace Panel
 
 		bool Same(const State& a, const State& b)
 		{
-			if (a.open != b.open || a.selected != b.selected || a.note != b.note || a.rows.size() != b.rows.size()) {
+			if (a.open != b.open || a.selected != b.selected || a.note != b.note || std::fabs(a.hold - b.hold) > 0.01f || a.rows.size() != b.rows.size()) {
 				return false;
 			}
 			for (std::size_t i = 0; i < a.rows.size(); ++i) {
@@ -45,7 +45,7 @@ namespace Panel
 			const int count = static_cast<int>(a_state.rows.size());
 			const int first = std::clamp(a_state.selected - kShown / 2, 0, std::max(0, count - kShown));
 			const int last = std::min(count, first + kShown);
-			const double height = 56.0 + kRow * (last - first) + 30.0;
+			const double height = 56.0 + kRow * (last - first) + 44.0;
 			Layer().FillRect(0x000000, 0.45, 0, 0, kWidth, height);
 			Layer().OutlineRect(1.5, kOrange, 0.9, 0, 0, kWidth, height);
 			Layer().Text("NEARBY SYSTEMS", 16, 20, 11, kOrange, 0, 1.0);
@@ -67,7 +67,14 @@ namespace Panel
 			if (last < count) {
 				Layer().Text("v", kWidth * 0.5, 50.0 + kRow * (last - first), 8, kOrange, 1, 0.6);
 			}
-			Layer().Text(a_state.note, 16, height - 14, 8, a_state.note.starts_with("NOT") ? kAlert : kOrange, 0, 0.9);
+			const bool blocked = a_state.note.starts_with("NOT");
+			const auto ink = blocked ? kAlert : kOrange;
+			Layer().Text(a_state.note, 16, height - 28, 9, ink, 0, 0.95);
+			// the hold bar: fills while the key is held
+			Layer().OutlineRect(1.2, ink, 0.8, 16, height - 16, kWidth - 32, 8);
+			if (a_state.hold > 0.0f) {
+				Layer().FillRect(ink, 0.8, 17, height - 15, (kWidth - 34) * std::min(1.0f, a_state.hold), 6);
+			}
 		}
 	}
 

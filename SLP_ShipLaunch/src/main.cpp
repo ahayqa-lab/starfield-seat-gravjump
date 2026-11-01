@@ -1011,11 +1011,16 @@ namespace
 			std::sort(planets.begin(), planets.end());
 			REX::INFO("Nearby list: {} planets and moons known", planets.size());
 		}
-		for (int n = 0; n < 25 && cursor < planets.size(); ++n, ++cursor) {
+		const auto began = Clock::now();
+		while (cursor < planets.size() && Clock::now() - began < std::chrono::microseconds(1500)) {  // a time budget: one route plot can take 20 ms
 			int        result = -1;
 			const auto legs = PlotRouteTo(planets[cursor], result);
 			if (!legs.empty()) {
 				found.try_emplace(legs.back().system, planets[cursor]);
+			}
+			++cursor;
+			if (found.contains(a_star)) {
+				break;
 			}
 		}
 		if (const auto it = found.find(a_star); it != found.end()) {
@@ -1398,12 +1403,15 @@ namespace
 		}
 		const auto look = shipRoot->world.rotate.Transpose() * (camera->cameraRoot->world.rotate * RE::NiPoint3{ 1, 0, 0 });
 		a_yaw = std::atan2(look.x, look.y) * 57.29578f;
+		const auto localLook = camera->cameraRoot->local.rotate * RE::NiPoint3{ 1, 0, 0 };
+		const float localYaw = std::atan2(localLook.x, localLook.y) * 57.29578f;
 		static float s_last = 1000.0f;
 		static int   s_lines = 0;
 		if (std::fabs(a_yaw - s_last) > 10.0f && s_lines < 60) {  // a bounded trace for checking the numbers
 			++s_lines;
 			s_last = a_yaw;
-			REX::INFO("Head yaw {:.0f} degrees from the ship's nose", a_yaw);
+			REX::INFO("Head yaw {:.0f} degrees from the ship's nose (the camera's own rotation: {:.0f}; parent is the ship: {})", a_yaw, localYaw,
+				camera->cameraRoot->parent == shipRoot ? "yes" : "no");
 		}
 		return true;
 	}
@@ -1430,10 +1438,23 @@ namespace
 		if (!GetHeadYaw(a_ship, yaw)) {
 			return;
 		}
+		static float             s_settleYaw = 1000.0f;
+		static Clock::time_point s_settleSince{};
 		if (!g_headRestSet) {
-			g_headRestSet = true;
-			g_headRest = yaw;
-			REX::INFO("Head: normal view at {:.0f} degrees", yaw);
+			if (std::fabs(yaw - s_settleYaw) > 3.0f) {  // still moving (arrival, sitting down): wait until it holds still
+				s_settleYaw = yaw;
+				s_settleSince = now;
+			}
+			if (now - s_settleSince > std::chrono::milliseconds(1500)) {
+				g_headRestSet = true;
+				g_headRest = yaw;
+				REX::INFO("Head: normal view at {:.0f} degrees", yaw);
+			} else {
+				g_selectedSystem = 0;
+				std::scoped_lock lock{ a_lock };
+				g_panelState = {};
+				return;
+			}
 		}
 		float left = g_headRest - yaw;
 		if (left > 180.0f) {
@@ -1473,6 +1494,7 @@ namespace
 			state.open = !list.empty();
 			state.selected = index;
 			state.note = list.empty() ? "" : list[index].result == 0 ? "HOLD " + SeatInput::KeyLabel() + " TO JUMP" : "NOT ENOUGH FUEL";
+			state.key = SeatInput::KeyLabel();
 		}
 		g_selectedSystem = state.open ? g_panelSelected : 0;
 		std::scoped_lock lock{ a_lock };
@@ -1562,7 +1584,7 @@ namespace
 					NoteFocus(*bar);
 					if (const auto target = ResolveJumpTarget(*bar, &why)) {
 						const auto plan = CachedJumpPlan(ship, *target);
-						wanted.show = true;
+						wanted.show = !g_panelOpen;  // the list has its own hold-to-jump line while it is open
 						wanted.mission = target->mission;
 						wanted.problem = plan.problem;
 						wanted.target = plan.label;
@@ -1664,6 +1686,7 @@ namespace
 			std::scoped_lock lock{ g_hudShare };
 			panel = g_panelState;
 		}
+		panel.hold = state.hold;
 		Panel::Update(panel);
 	}
 

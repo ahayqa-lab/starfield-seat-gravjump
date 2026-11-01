@@ -18,6 +18,8 @@ namespace Panel
 		std::vector<Row> rows;
 		int              selected{ 0 };
 		std::string      note;  // what holding the key does / what is wrong
+		std::string      key{ "Y" };
+		float            hold{ 0.0f };  // 0..1 hold progress of the jump key
 	};
 
 	void Update(const State& a_state);  // creates / redraws / hides; cheap when nothing changed
