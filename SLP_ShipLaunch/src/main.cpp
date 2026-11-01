@@ -1811,6 +1811,43 @@ namespace
 				++shown;
 				DumpAround(refs[i] - 8, 0, 0x88, "a reference to a marker name outside the UI copy (a source record starts here)");
 			}
+			// the vector those records sit in: a pointer to the first record (or one a few records before) is its "begin" field, which is at +0x168 of the data object
+			std::uint64_t begins[48]{};
+			int           nb = 0;
+			for (std::size_t i = 0; i < r && nb < 40; ++i) {
+				if (refs[i] < 0x1000000000ull) {
+					continue;  // a thread stack, not the heap
+				}
+				bool insideUi = false;
+				for (int k = 0; k < m; ++k) {
+					if (refs[i] >= owners[k] && refs[i] < owners[k] + 0x120) {
+						insideUi = true;
+					}
+				}
+				if (insideUi) {
+					continue;
+				}
+				for (int k = 0; k < 6 && nb < 40; ++k) {
+					begins[nb++] = refs[i] - 8 - 0x80ull * k;
+				}
+			}
+			static std::uintptr_t headers[48];
+			static std::uint64_t  headerValue[48];
+			const auto            h = nb ? FindAnyQwordInProcess(begins, nb, headers, headerValue, 48) : 0;
+			REX::INFO("Star map survey: {} possible vector header(s) (a pointer to a marker record)", h);
+			const auto moduleBase = REL::Offset(0).address();
+			for (std::size_t i = 0; i < h && i < 12; ++i) {
+				std::uint64_t endPtr = 0, cap = 0, owner = 0;
+				SafeRead(headers[i] + 8, endPtr);
+				SafeRead(headers[i] + 0x10, cap);
+				SafeRead(headers[i] - 0x168, owner);
+				std::string ownerNote;
+				if (owner >= moduleBase && owner < moduleBase + 0x8000000) {
+					ownerNote = std::format("module +{:X}", owner - moduleBase);
+				}
+				REX::INFO("Star map survey: header at {:X}: begin {:X} end {:X} cap {:X} ({} record(s) of 0x80); data object would start at {:X}, its first qword = {:X} {}",
+					headers[i], headerValue[i], endPtr, cap, endPtr > headerValue[i] ? (endPtr - headerValue[i]) / 0x80 : 0, headers[i] - 0x168, owner, ownerNote);
+			}
 		}
 		REX::INFO("Star map survey ends");
 	}
