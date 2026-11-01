@@ -1659,6 +1659,62 @@ namespace
 		}
 	}
 
+	// --- Dev survey: what do the landing events carry? ---
+	// The game announces the choosing of a landing site (star map / surface map) and the landing itself. The event structures are not known, so the raw
+	// bytes behind each event are written to the log (the first few of each kind), with pointers and form IDs explained. Only with DevKeys=1.
+	std::atomic_bool g_devEvents{ false };
+
+	template <class E>
+	class RawEventLogger final : public RE::BSTEventSink<E>
+	{
+	public:
+		explicit RawEventLogger(const char* a_name) :
+			_name(a_name) {}
+
+		RE::BSEventNotifyControl ProcessEvent(const E& a_event, RE::BSTEventSource<E>*) override
+		{
+			if (g_devEvents.load() && _lines < 24) {
+				++_lines;
+				const auto address = reinterpret_cast<std::uintptr_t>(&a_event);
+				REX::INFO("Event {} (#{}) at {:X}", _name, _lines, address);
+				DumpAround(address, 0, 0x80, _name);
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+	private:
+		const char* _name;
+		int         _lines{ 0 };
+	};
+
+	RawEventLogger<RE::StarMapMenu_SelectedLandingSite>       g_evSelected{ "StarMapMenu_SelectedLandingSite" };
+	RawEventLogger<RE::StarMapMenu_SelectedLandingSiteFailed> g_evSelectedFailed{ "StarMapMenu_SelectedLandingSiteFailed" };
+	RawEventLogger<RE::StarMapMenu_LandingInputInProgress>    g_evInProgress{ "StarMapMenu_LandingInputInProgress" };
+	RawEventLogger<RE::SurfaceMapMenu_MarkerClicked>          g_evClicked{ "SurfaceMapMenu_MarkerClicked" };
+	RawEventLogger<RE::SurfaceMapMenu_TryPlaceCustomMarker>   g_evPlaced{ "SurfaceMapMenu_TryPlaceCustomMarker" };
+	RawEventLogger<RE::ShipHud_LandingMarkerMap>              g_evHudMap{ "ShipHud_LandingMarkerMap" };
+	RawEventLogger<RE::MonocleMenu_SurfaceMap>                g_evMonocle{ "MonocleMenu_SurfaceMap" };
+	RawEventLogger<RE::Spaceship::LandingEvent>               g_evLanding{ "Spaceship_LandingEvent" };
+
+	void RegisterLandingEventLoggers()
+	{
+		const auto add = [](auto* a_source, auto* a_sink, const char* a_name) {
+			if (a_source) {
+				a_source->RegisterSink(a_sink);
+			} else {
+				REX::WARN("Event source {} not found", a_name);
+			}
+		};
+		add(RE::StarMapMenu_SelectedLandingSite::GetEventSource(), &g_evSelected, "SelectedLandingSite");
+		add(RE::StarMapMenu_SelectedLandingSiteFailed::GetEventSource(), &g_evSelectedFailed, "SelectedLandingSiteFailed");
+		add(RE::StarMapMenu_LandingInputInProgress::GetEventSource(), &g_evInProgress, "LandingInputInProgress");
+		add(RE::SurfaceMapMenu_MarkerClicked::GetEventSource(), &g_evClicked, "MarkerClicked");
+		add(RE::SurfaceMapMenu_TryPlaceCustomMarker::GetEventSource(), &g_evPlaced, "TryPlaceCustomMarker");
+		add(RE::ShipHud_LandingMarkerMap::GetEventSource(), &g_evHudMap, "ShipHud_LandingMarkerMap");
+		add(RE::MonocleMenu_SurfaceMap::GetEventSource(), &g_evMonocle, "MonocleMenu_SurfaceMap");
+		add(RE::Spaceship::LandingEvent::GetEventSource(), &g_evLanding, "Spaceship::LandingEvent");
+	}
+
 	void SurveyMarkerStrings()
 	{
 		const auto began = Clock::now();
@@ -1707,7 +1763,8 @@ namespace
 		if (!enabled) {
 			return;
 		}
-		REX::INFO("Dev keys are on: Caps Lock runs the marker survey (open the star map on a planet first)");
+		REX::INFO("Dev keys are on: Caps Lock runs the marker survey (open the star map on a planet first); the landing events are logged");
+		g_devEvents = true;
 		std::thread([] {
 			bool was = false;
 			while (true) {
@@ -2985,6 +3042,7 @@ namespace
 		if (a_message->type == SFSE::MessagingInterface::kPostDataLoad) {
 			RE::UI::GetSingleton()->RegisterSink<RE::MenuOpenCloseEvent>(&g_menuWatcher);
 			RE::Spaceship::GravJumpEvent::GetEventSource()->RegisterSink(&g_gravJumpWatcher);
+			RegisterLandingEventLoggers();
 			StartRenderScaleSync();
 			LoadNames();
 			LoadDestinations();
