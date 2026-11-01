@@ -181,7 +181,7 @@ namespace Panel
 				return false;
 			}
 			for (std::size_t i = 0; i < a.rows.size(); ++i) {
-				if (a.rows[i].name != b.rows[i].name || a.rows[i].status != b.rows[i].status || std::fabs(a.rows[i].distance - b.rows[i].distance) > 0.05f) {
+				if (a.rows[i].name != b.rows[i].name || a.rows[i].status != b.rows[i].status || a.rows[i].course != b.rows[i].course || std::fabs(a.rows[i].distance - b.rows[i].distance) > 0.05f) {
 					return false;
 				}
 			}
@@ -237,7 +237,13 @@ namespace Panel
 					Layer().FillRect(kOrange, 0.22 * f, 8, y - 2, kWidth - 16, kRow - 2);
 					Layer().OutlineRect(1.2, kOrange, 0.95 * f, 8, y - 2, kWidth - 16, kRow - 2);
 				}
-				Layer().Text(row.name, 18, y + 9, 9, ink, 0, (i == a_state.selected ? 1.0 : 0.75) * f);
+				if (row.course > 0) {  // on the plotted course: a small arrow in the left margin (a ring around it for the last system)
+					Layer().FillPolygon(kOrange, 0.95 * f, { { 9.5, y + 4.5 }, { 9.5, y + 13.5 }, { 15.5, y + 9.0 } });
+					if (row.course == 2) {
+						Layer().StrokePolygon(1.2, kOrange, 0.9 * f, HudUi::Circle(12.5, y + 9.0, 7.0), true);
+					}
+				}
+				Layer().Text(row.name, 22, y + 9, 9, ink, 0, (i == a_state.selected ? 1.0 : 0.75) * f);
 				Layer().Text(std::format("{:.1f} LY", row.distance), kWidth - 18, y + 9, 8, ink, 2, 0.8 * f);
 			}
 			if (first > 0) {
@@ -250,6 +256,11 @@ namespace Panel
 			const auto   ink = blocked ? kAlert : kOrange;
 			const double fNote = textFade(16, height - 28);
 			Layer().Text(a_state.note, 16, height - 28, 9, ink, 0, 0.95 * fNote);
+			if (a_state.selected >= 0 && a_state.selected < count && a_state.hasCourse && !blocked) {  // what this jump does to the plotted course
+				const int         c = a_state.rows[a_state.selected].course;
+				const char* const tag = c == 2 ? "ENDS YOUR COURSE" : c == 1 ? "ON YOUR COURSE" : "LEAVES YOUR COURSE";
+				Layer().Text(tag, kWidth - 16, height - 28, 8, kOrange, 2, (c == 0 ? 0.6 : 0.95) * fNote);
+			}
 			// the hold bar: fills while the key is held
 			const double fBar = animated ? std::clamp((a_tp - (kUiIn + 0.5)) / 0.45, 0.0, 1.0) : 1.0;
 			Layer().OutlineRect(1.2, ink, 0.8 * fBar, 16, height - 16, kWidth - 32, 8);

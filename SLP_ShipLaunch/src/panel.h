@@ -10,6 +10,7 @@ namespace Panel
 		std::string name;      // upper case
 		float       distance;  // light years
 		int         status;    // 0 reachable, 1 not enough fuel
+		int         course{ 0 };  // 0 not on the plotted course, 1 a stop on it, 2 its last system
 	};
 
 	struct State
@@ -17,6 +18,7 @@ namespace Panel
 		bool             open{ false };
 		std::vector<Row> rows;
 		int              selected{ 0 };
+		bool             hasCourse{ false };  // a course is plotted
 		std::string      note;  // what holding the key does / what is wrong
 		std::string      key{ "Y" };
 		float            hold{ 0.0f };  // 0..1 hold progress of the jump key

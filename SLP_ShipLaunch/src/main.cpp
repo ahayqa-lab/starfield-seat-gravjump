@@ -1638,8 +1638,17 @@ namespace
 			index += SeatInput::TakeSelectionDelta();
 			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
 			g_panelSelected = list.empty() ? 0 : list[index].system;
+			// the plotted course: a jump to one of its stops keeps it, a jump anywhere else clears it (see CheckCourseAfterArrival)
+			const auto course = GetRememberedCourse();
+			state.hasCourse = !course.empty();
 			for (const auto& n : list) {
-				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1 });
+				int mark = 0;
+				for (const auto& leg : course) {
+					if (leg.system == n.system) {
+						mark = (&leg == &course.back()) ? 2 : 1;
+					}
+				}
+				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1, mark });
 			}
 			state.open = !list.empty();
 			state.selected = index;
