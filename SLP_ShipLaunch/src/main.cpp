@@ -2005,12 +2005,383 @@ namespace
 		return true;
 	}
 
+	// --- The game's own marker builder (RVA 167B240): fills a vector of 0x80-byte records with a planet's map markers, no map needed ---
+	// FUN_14167b240(context, planet form, position or null); the context is { u32* body id, vector* out, byte flag at +0x10 }.
+	struct BuilderVector
+	{
+		std::uintptr_t begin{ 0 };
+		std::uintptr_t end{ 0 };
+		std::uintptr_t cap{ 0 };
+	};
+	struct BuilderContext
+	{
+		std::uint32_t* bodyId;
+		BuilderVector* out;
+		std::uint8_t   flag;
+		std::uint8_t   pad[7];
+	};
+
+	// The game walks a body's worldspaces with FUN_1403A6500(body id, unique_function<ForEachResult(const TESWorldSpace&)>) and the marker builder runs for each one.
+	// The function object is laid out like the game's own lambda (vtable 4C92EF0): +0 vtable, +8 the closure (= the builder context), +0x20 pointer to itself.
+	struct ForEachFunctor
+	{
+		std::uintptr_t vtable;
+		void*          closure;
+		std::uint8_t   pad[0x10];
+		void*          self;
+		std::uint8_t   tail[0x20];
+	};
+
+	bool CallMarkerBuilder(BuilderContext* a_context, void* a_planet);
+
+	// our own callback in the function object's place: logs each worldspace the walk finds and runs the game's marker builder on it
+	BuilderContext* g_walkContext = nullptr;
+	std::string     g_walkLog;
+
+	std::int32_t WalkInvoke(void*, void* a_worldspace)
+	{
+		std::uint32_t id = 0;
+		std::uint8_t  type = 0;
+		SafeRead(reinterpret_cast<std::uintptr_t>(a_worldspace) + 0x28, id);
+		SafeRead(reinterpret_cast<std::uintptr_t>(a_worldspace) + 0x2E, type);
+		std::uint64_t f1f0 = 0, fd8 = 0;
+		std::uint8_t  ff2 = 0;
+		SafeRead(reinterpret_cast<std::uintptr_t>(a_worldspace) + 0x1F0, f1f0);
+		SafeRead(reinterpret_cast<std::uintptr_t>(a_worldspace) + 0xD8, fd8);
+		SafeRead(reinterpret_cast<std::uintptr_t>(a_worldspace) + 0xF2, ff2);
+		g_walkLog += std::format("  fields: +0x1F0 {:X}, +0xD8 {:X}, +0xF2 {:02X}\n", f1f0, fd8, ff2);
+		const auto before = g_walkContext->out->end - g_walkContext->out->begin;
+		const bool ok = CallMarkerBuilder(g_walkContext, a_worldspace);
+		g_walkLog += std::format("  worldspace {:X} id {:08X} type {:X}: builder {} added {} record(s)\n", reinterpret_cast<std::uintptr_t>(a_worldspace), id, type, ok ? "ok" : "FAULTED",
+			((g_walkContext->out->end - g_walkContext->out->begin) - before) >> 7);
+		return 1;  // continue
+	}
+
+	void* g_walkVtable[4] = { nullptr, nullptr, reinterpret_cast<void*>(&WalkInvoke), reinterpret_cast<void*>(&WalkInvoke) };
+
+	bool CallWorldspaceWalk(std::uint32_t a_body, BuilderContext* a_context)
+	{
+		g_walkContext = a_context;
+		g_walkLog.clear();
+		ForEachFunctor functor{};
+		functor.vtable = reinterpret_cast<std::uintptr_t>(g_walkVtable);
+		functor.closure = a_context;
+		functor.self = &functor;
+		using Fn = void (*)(std::uint32_t, void*);
+		__try {
+			reinterpret_cast<Fn>(REL::Offset(0x3A6500).address())(a_body, &functor);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	// Dev: listens to the game's own calls of the marker builder (both call sites) and logs what it is given and what it adds.
+	std::uintptr_t g_originalBuilder = 0;
+
+	std::uint64_t BuilderListener(std::uintptr_t a_context, std::uintptr_t a_planet, std::uintptr_t a_position)
+	{
+		std::uint64_t q0 = 0, q1 = 0, q2 = 0, b0 = 0, e0 = 0, c0 = 0;
+		SafeRead(a_context, q0);
+		SafeRead(a_context + 8, q1);
+		SafeRead(a_context + 0x10, q2);
+		SafeRead(q1, b0);
+		SafeRead(q1 + 8, e0);
+		SafeRead(q1 + 0x10, c0);
+		std::uint32_t body = 0, ws = 0;
+		std::uint8_t  wsType = 0, wsF2 = 0;
+		std::uint64_t w1f0 = 0, wd8 = 0;
+		SafeRead(static_cast<std::uintptr_t>(q0), body);
+		SafeRead(a_planet + 0x28, ws);
+		SafeRead(a_planet + 0x2E, wsType);
+		SafeRead(a_planet + 0xF2, wsF2);
+		SafeRead(a_planet + 0x1F0, w1f0);
+		SafeRead(a_planet + 0xD8, wd8);
+		const auto result = reinterpret_cast<std::uint64_t (*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(g_originalBuilder)(a_context, a_planet, a_position);
+		std::uint64_t e1 = 0;
+		SafeRead(q1 + 8, e1);
+		REX::INFO("BuilderListener: ctx {:X} [{:X} {:X} {:X}] body {:08X} vec {:X}..{:X} cap {:X}; worldspace {:X} id {:08X} type {:X} +F2 {:02X} +1F0 {:X} +D8 {:X}; position {:X}; added {} record(s)", a_context, q0, q1, q2,
+			body, b0, e0, c0, a_planet, ws, wsType, wsF2, w1f0, wd8, a_position, (e1 - e0) >> 7);
+		return result;
+	}
+
+	std::string InstallBuilderListener()
+	{
+		std::string out;
+		for (const auto offset : { 0x169737Bull, 0x169599Dull }) {
+			const auto site = REL::Offset(offset).address();
+			const auto bytes = reinterpret_cast<const std::uint8_t*>(site);
+			const auto target = site + 5 + *reinterpret_cast<const std::int32_t*>(site + 1);
+			if (bytes[0] != 0xE8 || target != REL::Offset(0x167B240).address()) {
+				out += std::format("call at {:X} not found where expected; ", offset);
+				continue;
+			}
+			g_originalBuilder = REL::GetTrampoline().write_call<5>(site, &BuilderListener);
+			out += std::format("listening at {:X}; ", offset);
+		}
+		return out;
+	}
+
+	// The second path the game runs for a body (RVA 16958A0): walks the planet's table of surface entries and runs the builder for each (the cities and outposts).
+	// FUN_1416958a0(knowledge manager +0x8B0, unused, u32* body id, context).
+	bool CallPlanetTable(std::uint32_t* a_body, BuilderContext* a_context)
+	{
+		__try {
+			const auto manager = reinterpret_cast<std::uintptr_t (*)()>(REL::Offset(0x23FF640).address())();
+			const auto table = *reinterpret_cast<std::uintptr_t*>(manager + 0x8B0);
+			reinterpret_cast<void* (*)(std::uintptr_t, std::uintptr_t, std::uint32_t*, BuilderContext*)>(REL::Offset(0x16958A0).address())(table, 0, a_body, a_context);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	bool CallMarkerBuilder(BuilderContext* a_context, void* a_planet)
+	{
+		using Fn = std::uint64_t (*)(BuilderContext*, void*, void*);
+		__try {
+			reinterpret_cast<Fn>(REL::Offset(0x167B240).address())(a_context, a_planet, nullptr);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	// the body (planet / moon) the player's ship is at: the game's own lookup (RVA 16D30E0), 0 when the ship is landed or has none
+	std::uint32_t LocationOfRef(void*)
+	{
+		using Fn = std::uint32_t* (*)(std::uint32_t*, void*, void*, void*);
+		std::uint32_t out = 0;
+		__try {
+			reinterpret_cast<Fn>(REL::Offset(0x16D30E0).address())(&out, nullptr, nullptr, nullptr);
+		} __except (1) {
+			return 0;
+		}
+		return out;
+	}
+
+	bool CallTableLookup(std::uint64_t a_rva, std::uint32_t a_id, std::int32_t* a_out)
+	{
+		__try {
+			reinterpret_cast<void* (*)(std::int32_t*, std::uint32_t, void*, void*)>(REL::Offset(a_rva).address())(a_out, a_id, nullptr, nullptr);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	// 231F860(out, &galaxy table pointer, id): the body an id is at, as the star map's own "is the player at this body" check uses it (RefreshPanelData -> 16CF0F0)
+	bool CallBodyOf(std::uint32_t a_id, std::int32_t* a_out)
+	{
+		__try {
+			const auto manager = reinterpret_cast<std::uintptr_t (*)()>(REL::Offset(0x23FF640).address())();
+			std::uintptr_t table = *reinterpret_cast<std::uintptr_t*>(manager + 0x8B0);
+			reinterpret_cast<void* (*)(std::int32_t*, std::uintptr_t*, std::uint32_t)>(REL::Offset(0x231F860).address())(a_out, &table, a_id);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	// The planet a ship is orbiting, the way the Papyrus function ObjectReference.GetCurrentPlanet does it (RVA 2083A20): the ref's id through 90D060, then the galaxy
+	// table lookup 231FBC0 turns that into the planet's form id. 0 when the ship is not in orbit of one.
+	std::uint32_t PlanetOfShip(void* a_ship)
+	{
+		__try {
+			std::uint32_t id = 0;
+			reinterpret_cast<std::uint32_t* (*)(std::uint32_t*, void*)>(REL::Offset(0x90D060).address())(&id, a_ship);
+			if (!id) {
+				return 0;
+			}
+			std::int32_t out[8]{};
+			reinterpret_cast<void* (*)(std::int32_t*, std::uint32_t, void*, void*)>(REL::Offset(0x231FBC0).address())(out, id, nullptr, nullptr);
+			return static_cast<std::uint32_t>(out[0]);
+		} __except (1) {
+			return 0;
+		}
+	}
+
+	// Dev test (game thread): what does the builder give for the planet the ship is orbiting?
+	std::string DirectMarkerTest()
+	{
+		std::string log;
+		const auto  player = RE::PlayerCharacter::GetSingleton();
+		const auto  ship = player ? player->GetSpaceship(true) : nullptr;
+		if (!ship) {
+			return "no ship";
+		}
+		const auto id = LocationOfRef(ship);
+		log += std::format("ship location id {:08X}\n", id);
+		const auto form = RE::TESForm::LookupByID(id);
+		if (!form) {
+			return log + "no such form\n";
+		}
+		log += std::format("form type {} editor id '{}'\n", static_cast<int>(form->GetFormType()), form->GetFormEditorID() ? form->GetFormEditorID() : "");
+		// where does the orbit zone point at its planet? scan the zone's record (and the ship's) for the planet's id / address
+		{
+			const auto jemison = RE::TESForm::LookupByID(0x0003F5A1);
+			for (const auto& [what, base, size] : { std::tuple<const char*, std::uintptr_t, std::size_t>{ "orbit zone", reinterpret_cast<std::uintptr_t>(form), 0x400 },
+					std::tuple<const char*, std::uintptr_t, std::size_t>{ "ship", reinterpret_cast<std::uintptr_t>(ship), 0x600 } }) {
+				for (std::size_t off = 0; off < size; off += 4) {
+					std::uint32_t v32 = 0;
+					std::uint64_t v64 = 0;
+					if (SafeRead(base + off, v32) && v32 == 0x0003F5A1) {
+						log += std::format("  {} +{:X} holds the planet id\n", what, off);
+					}
+					if (jemison && off % 8 == 0 && SafeRead(base + off, v64) && v64 == reinterpret_cast<std::uint64_t>(jemison)) {
+						log += std::format("  {} +{:X} holds the planet record pointer\n", what, off);
+					}
+				}
+			}
+		}
+		// the game's table lookups on several ids: 231F860 (a sibling of the planet -> system lookup 231F9B0)
+		for (const auto probe : { 0x0005BD70u, ship->formID, 0x0003F5A1u }) {
+			for (const auto rva : { 0x231F860ull, 0x231F9B0ull }) {
+				std::int32_t out[8]{};
+				const bool   ok = CallTableLookup(rva, probe, out);
+				log +=std::format("  lookup {:X}({:08X}) -> {} [{:08X} {:08X} {:08X}]\n", rva, probe, ok ? "ok" : "FAULT", out[0], out[1], out[2]);
+			}
+		}
+		for (const auto probe : { 0x0005BD70u, ship->formID, 0x0003F5A1u, 0x00000014u }) {
+			std::int32_t out[8]{};
+			const bool   ok = CallBodyOf(probe, out);
+			log += std::format("  body-of({:08X}) -> {} [{:08X} {:08X}]\n", probe, ok ? "ok" : "FAULT", out[0], out[1]);
+		}
+		// any pointer (one or two levels deep) from the orbit zone or the ship to a planet record (form type 186)?
+		{
+			const auto isPlanet = [](std::uint64_t p, std::uint32_t& id) {
+				std::uint8_t type = 0;
+				return p > 0x10000 && SafeRead(static_cast<std::uintptr_t>(p) + 0x2E, type) && type == 186 && SafeRead(static_cast<std::uintptr_t>(p) + 0x28, id);
+			};
+			for (const auto& [what, base, size] : { std::tuple<const char*, std::uintptr_t, std::size_t>{ "orbit zone", reinterpret_cast<std::uintptr_t>(form), 0x400 },
+					std::tuple<const char*, std::uintptr_t, std::size_t>{ "ship", reinterpret_cast<std::uintptr_t>(ship), 0x600 } }) {
+				for (std::size_t off = 0; off < size; off += 8) {
+					std::uint64_t p = 0;
+					std::uint32_t pid = 0;
+					if (!SafeRead(base + off, p) || p < 0x10000) {
+						continue;
+					}
+					if (isPlanet(p, pid)) {
+						log += std::format("  {} +{:X} -> planet {:08X}\n", what, off, pid);
+						continue;
+					}
+					for (std::size_t off2 = 0; off2 < 0x200; off2 += 8) {
+						std::uint64_t q = 0;
+						if (SafeRead(static_cast<std::uintptr_t>(p) + off2, q) && isPlanet(q, pid)) {
+							log += std::format("  {} +{:X} -> +{:X} -> planet {:08X}\n", what, off, off2, pid);
+						}
+					}
+				}
+			}
+		}
+		// ... and the other way round: does the planet's record point at its orbit zone?
+		{
+			const auto jemison = RE::TESForm::LookupByID(0x0003F5A1);
+			if (jemison) {
+				for (std::size_t off = 0; off < 0x600; off += 4) {
+					std::uint32_t v32 = 0;
+					std::uint64_t v64 = 0;
+					if (SafeRead(reinterpret_cast<std::uintptr_t>(jemison) + off, v32) && v32 == id) {
+						log += std::format("  planet record +{:X} holds the orbit zone id\n", off);
+					}
+					if (off % 8 == 0 && SafeRead(reinterpret_cast<std::uintptr_t>(jemison) + off, v64) && v64 == reinterpret_cast<std::uint64_t>(form)) {
+						log += std::format("  planet record +{:X} holds the orbit zone pointer\n", off);
+					}
+				}
+			}
+		}
+		// test: the orbit zone is not the planet; Jemison's planet record is 0003F5A1
+		const std::uint32_t planetId = PlanetOfShip(ship);
+		log += std::format("PlanetOfShip -> {:08X}\n", planetId);
+		const auto          planet = RE::TESForm::LookupByID(planetId);
+		log += std::format("planet {:08X}: {}\n", planetId, planet ? std::format("type {} '{}'", static_cast<int>(planet->GetFormType()), planet->GetFormEditorID() ? planet->GetFormEditorID() : "") : "no such form");
+		if (!planet) {
+			return log;
+		}
+		BuilderVector  out{};
+		std::uint32_t  body = planetId;
+		BuilderContext context{ &body, &out, 0, {} };
+		const auto     began = Clock::now();
+		const bool     ok = CallWorldspaceWalk(planetId, &context);
+		log += "worldspaces visited:\n" + g_walkLog;
+		const auto tableBegan = Clock::now();
+		const bool tableOk = CallPlanetTable(&body, &context);
+		log += std::format("planet table {} in {} us\n", tableOk ? "returned" : "FAULTED", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tableBegan).count());
+		log += std::format("builder {} in {} us, {} record(s)\n", ok ? "returned" : "FAULTED", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count(),
+			out.end > out.begin ? (out.end - out.begin) >> 7 : 0);
+		for (auto rec = out.begin; ok && rec < out.end && rec - out.begin < 0x80 * 40; rec += 0x80) {
+			std::uint64_t name = 0, suffix = 0, quest = 0;
+			SafeRead(rec + 8, name);
+			SafeRead(rec + 0x10, suffix);
+			SafeRead(rec + 0x18, quest);
+			log += std::format("  record {:X}: '{}' '{}' quest '{}'\n    ", rec, ReadEntryText(static_cast<std::uintptr_t>(name)), ReadEntryText(static_cast<std::uintptr_t>(suffix)),
+				ReadEntryText(static_cast<std::uintptr_t>(quest)));
+			for (std::size_t off = 0; off < 0x80; off += 8) {
+				std::uint64_t q = 0;
+				SafeRead(rec + off, q);
+				log += std::format("{:016X} ", q);
+				if (off % 32 == 24) {
+					log += "\n    ";
+				}
+			}
+			double lat = 0, lon = 0;
+			SafeRead(rec + 0x20, lat);
+			SafeRead(rec + 0x28, lon);
+			log += std::format("(doubles +0x20 {:.4f} +0x28 {:.4f})\n", lat, lon);
+		}
+		return log;
+	}
+
 	void AddMarker(std::vector<PlanetMarker>& a_list, PlanetMarker&& a_marker)
 	{
 		const bool known = std::any_of(a_list.begin(), a_list.end(), [&](const PlanetMarker& o) { return o.name == a_marker.name && std::fabs(o.lat - a_marker.lat) < 1e-6; });
 		if (!known) {
 			a_list.push_back(std::move(a_marker));
 		}
+	}
+
+	// The planet the ship is orbiting: its landing sites straight from the game's own builder, no star map involved (game thread, about 2 ms).
+	// The records are 0x80 bytes: +0 form id of the place, +8 / +0x10 / +0x18 name / suffix / quest line (string pool entries), +0x40 / +0x48 latitude / longitude
+	// (radians), +0x68 type. The builder's result vector is left to the game's allocator and never freed (a few KB per planet, read once per arrival).
+	std::vector<PlanetMarker> ReadMarkersDirect()
+	{
+		std::vector<PlanetMarker> list;
+		const auto                player = RE::PlayerCharacter::GetSingleton();
+		const auto                ship = player ? player->GetSpaceship(true) : nullptr;
+		if (!ship) {
+			return list;
+		}
+		std::uint32_t body = PlanetOfShip(ship);
+		if (!body) {
+			return list;
+		}
+		auto*          out = new BuilderVector{};  // lives on: the game's code owns the buffer it grows
+		BuilderContext context{ &body, out, 0, {} };
+		CallWorldspaceWalk(body, &context);  // the game runs both walks for a body: its worldspaces, then the planet's table of surface entries
+		CallPlanetTable(&body, &context);
+		for (auto rec = out->begin; out->begin && rec < out->end && rec - out->begin < 0x80 * 64; rec += 0x80) {
+			PlanetMarker  m;
+			std::uint64_t name = 0, suffix = 0, quest = 0, latBits = 0, lonBits = 0;
+			SafeRead(rec + 8, name);
+			SafeRead(rec + 0x10, suffix);
+			SafeRead(rec + 0x18, quest);
+			m.name = ReadEntryText(static_cast<std::uintptr_t>(name));
+			if (m.name.empty()) {
+				continue;
+			}
+			m.suffix = ReadEntryText(static_cast<std::uintptr_t>(suffix));
+			m.quest = ReadEntryText(static_cast<std::uintptr_t>(quest));
+			SafeRead(rec + 0x40, latBits);
+			SafeRead(rec + 0x48, lonBits);
+			std::memcpy(&m.lat, &latBits, 8);
+			std::memcpy(&m.lon, &lonBits, 8);
+			std::uint8_t type = 0;
+			SafeRead(rec + 0x68, type);
+			m.type = type;
+			SafeRead(rec, m.formId);
+			AddMarker(list, std::move(m));
+		}
+		return list;
 	}
 
 	// The slow way: one pass over the process's memory for the element vtable (up to 8 s while the map is open).
@@ -2091,7 +2462,34 @@ namespace
 		return out;
 	}
 
+	// The right-hand list's data: asked of the game's own marker builder on the game thread; nothing is opened or shown.
 	void StartMarkerFetch()
+	{
+		if (g_fetching.exchange(true)) {
+			return;
+		}
+		const auto generation = g_markersGeneration.load();
+		SFSE::GetTaskInterface()->AddTask([generation] {
+			const auto began = Clock::now();
+			auto       best = ReadMarkersDirect();
+			REX::INFO("Landing sites: {} marker(s) read directly in {} us", best.size(), std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count());
+			for (const auto& m : best) {
+				REX::INFO("Landing sites:   \"{}\"{} lat {:.4f} lon {:.4f} type {} id {:08X}{}", m.name, m.suffix, m.lat, m.lon, m.type, m.formId, m.quest.empty() ? "" : " quest: " + m.quest);
+			}
+			if (best.empty()) {
+				g_fetchFailedAt = Clock::now();
+			}
+			{
+				std::scoped_lock lock{ g_markersLock };
+				g_markers = std::move(best);
+				g_markersFetchedGen = generation;
+			}
+			g_fetching = false;
+		});
+	}
+
+	// The old way (kept for the dev survey): the star map is opened for a moment and its marker objects are read; the planet scene shows for about 0.8 s.
+	void StartMarkerFetchViaMap()
 	{
 		if (g_fetching.exchange(true)) {
 			return;
@@ -3571,6 +3969,105 @@ namespace
 				});
 				std::this_thread::sleep_for(std::chrono::seconds(3));
 				Report("findpath: done");
+			}).detach();
+		} else if (a_config.scenario == "direct") {
+			Report("direct: calling the game's marker builder without the map");
+			std::thread([] {
+				const auto text = OnGameThread<std::string>([] { return DirectMarkerTest(); }, std::chrono::seconds(20)).value_or("game thread unresponsive");
+				std::istringstream lines(text);
+				for (std::string line; std::getline(lines, line);) {
+					Report("direct: " + line);
+				}
+			}).detach();
+		} else if (a_config.scenario == "listen") {
+			Report("listen: hooking the marker builder, then opening the map");
+			std::thread([] {
+				const auto installed = OnGameThread<std::string>([] { return InstallBuilderListener(); }, std::chrono::seconds(10)).value_or("game thread unresponsive");
+				Report("listen: " + installed);
+				SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow); });
+				std::this_thread::sleep_for(std::chrono::seconds(10));
+				SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide); });
+			}).detach();
+		} else if (a_config.scenario == "directopen") {
+			// the same direct call while the star map is open (does opening the map prepare something the builder needs?)
+			Report("directopen: opening the map, then calling the builder");
+			std::thread([] {
+				SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow); });
+				std::this_thread::sleep_for(std::chrono::seconds(8));
+				const auto text = OnGameThread<std::string>([] { return DirectMarkerTest(); }, std::chrono::seconds(20)).value_or("game thread unresponsive");
+				std::istringstream lines(text);
+				for (std::string line; std::getline(lines, line);) {
+					Report("directopen: " + line);
+				}
+				SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide); });
+			}).detach();
+		} else if (a_config.scenario == "vecwatch") {
+			// Who builds the planet's marker records (BodyInspectState +0x168)? The map is opened once to learn where that object lives, closed, and a write watch is
+			// armed on its marker vector (and the first record) while the map is opened again: if the game reuses the memory, the writers and their callers are logged.
+			Report("vecwatch: opening the map to find the planet state object");
+			std::thread([] {
+				const auto show = [] { SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow); }); };
+				const auto hide = [] { SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide); }); };
+				const auto findState = []() -> std::uintptr_t {
+					// the SelectedLandingSite sink lives at +0x120 of the object (vtable 4C940C0)
+					std::uint64_t  vtable = REL::Offset(0).address() + 0x4C940C0;
+					static std::uintptr_t found[4096];
+					static std::uint64_t  which[4096];
+					const auto            n = FindAnyQwordInProcess(&vtable, 1, found, which, 4096);
+					for (std::size_t i = 0; i < n; ++i) {
+						const auto     base = found[i] - 0x120;
+						std::uintptr_t b = 0, e = 0;
+						if (SafeRead(base + 0x168, b) && SafeRead(base + 0x170, e) && b && e > b && ((e - b) & 0x7F) == 0 && ((e - b) >> 7) < 64) {
+							return base;
+						}
+					}
+					REX::INFO("vecwatch: {} object(s) with the sink vtable, none with a marker vector", n);
+					return 0;
+				};
+				show();
+				std::uintptr_t state = 0;
+				for (int i = 0; i < 60 && !state; ++i) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+					state = findState();
+				}
+				if (!state) {
+					Report("vecwatch: no planet state object found");
+					return;
+				}
+				std::uintptr_t begin = 0, end = 0;
+				SafeRead(state + 0x168, begin);
+				SafeRead(state + 0x170, end);
+				Report(std::format("vecwatch: state object {:X}, records {:X}..{:X} ({} records)", state, begin, end, (end - begin) >> 7));
+				{
+					std::uint32_t body = 0, other = 0;
+					SafeRead(state + 0xC90, body);
+					SafeRead(state + 0xCD4, other);
+					Report(std::format("vecwatch: map body id (+0xC90) {:08X}, +0xCD4 {:08X}", body, other));
+					for (const auto id : { body, other }) {
+						if (const auto form = RE::TESForm::LookupByID(id)) {
+							Report(std::format("vecwatch:   {:08X} is form type {} '{}'", id, static_cast<int>(form->GetFormType()), form->GetFormEditorID() ? form->GetFormEditorID() : ""));
+						}
+					}
+				}
+				std::this_thread::sleep_for(std::chrono::seconds(2));
+				hide();
+				std::this_thread::sleep_for(std::chrono::seconds(4));
+				std::uintptr_t again = findState();
+				Report(std::format("vecwatch: after closing the map the state object is {:X}", again));
+				const std::uintptr_t slots[4] = { state + 0x168, state + 0x170, begin + 8, begin + 0x20 };
+				std::thread([show] {
+					std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+					show();
+				}).detach();
+				const auto report = WatchWritesMulti(slots, 4, 14000);
+				Report("vecwatch: result");
+				std::istringstream lines(report);
+				for (std::string line; std::getline(lines, line);) {
+					Report("vecwatch:   " + line);
+				}
+				std::uintptr_t second = findState();
+				Report(std::format("vecwatch: second open state object {:X}", second));
+				hide();
 			}).detach();
 		} else if (a_config.scenario == "markers") {
 			// The whole right-hand list pipeline: the star map is opened invisibly, the markers are read, the map is closed.
