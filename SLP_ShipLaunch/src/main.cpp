@@ -1661,21 +1661,35 @@ namespace
 
 	void SurveyMarkerStrings()
 	{
-		REX::INFO("Marker survey begins (searching the memory for the marker names)");
+		const auto began = Clock::now();
+		REX::INFO("Marker survey begins (two passes over the memory: the names, then the pointers to them)");
 		static const char* const names[] = { "Science Outpost", "Industrial Outpost", "Mast District" };
-		for (const auto name : names) {
-			std::uintptr_t hits[24]{};
-			const auto     n = FindBytesInProcess(name, std::strlen(name), hits, 24);
-			REX::INFO("Marker survey: \"{}\" found {} time(s)", name, n);
-			for (std::size_t i = 0; i < n && i < 4; ++i) {
-				DumpAround(hits[i], 0x10, 0x30, "the text itself");
-				std::uintptr_t refs[12]{};
-				const auto     m = FindQwordInProcess(hits[i], refs, 12);
-				REX::INFO("Marker survey: {} pointer(s) to the text at {:X}", m, hits[i]);
-				for (std::size_t r = 0; r < m && r < 3; ++r) {
-					DumpAround(refs[r], 0x40, 0x80, "around a pointer to the text");
+		std::uintptr_t           hits[24]{};
+		std::size_t              which[24]{};
+		const auto               n = FindStringsInProcess(names, 3, hits, which, 24, 4);
+		REX::INFO("Marker survey: pass 1 found {} text(s) in {} s", n, std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - began).count());
+		std::uint64_t values[24]{};
+		for (std::size_t i = 0; i < n; ++i) {
+			values[i] = hits[i];
+			DumpAround(hits[i], 0x10, 0x30, std::format("the text \"{}\"", names[which[i]]).c_str());
+		}
+		std::uintptr_t refs[48]{};
+		std::uint64_t  refValue[48]{};
+		const auto     m = FindAnyQwordInProcess(values, n, refs, refValue, 48);
+		REX::INFO("Marker survey: pass 2 found {} pointer(s) to those texts, total {} s", m, std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - began).count());
+		std::size_t shown[3]{};
+		for (std::size_t r = 0; r < m; ++r) {
+			std::size_t nameIndex = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				if (hits[i] == refValue[r]) {
+					nameIndex = which[i];
 				}
 			}
+			if (shown[nameIndex] >= 3) {
+				continue;
+			}
+			++shown[nameIndex];
+			DumpAround(refs[r], 0x40, 0x80, std::format("around a pointer to \"{}\"", names[nameIndex]).c_str());
 		}
 		REX::INFO("Marker survey ends");
 	}

@@ -18,3 +18,8 @@ std::size_t FindQwordInProcess(std::uint64_t a_value, std::uintptr_t* a_out, std
 std::size_t FindBytesInProcess(const void* a_pattern, std::size_t a_length, std::uintptr_t* a_out, std::size_t a_max);
 // Is the key down right now (a virtual key code)?
 bool IsKeyDown(int a_virtualKey);
+
+// One pass over the memory for several strings at once: a_out[i] / a_which[i] = where / which string (up to a_max hits in total, at most a_perPattern each).
+std::size_t FindStringsInProcess(const char* const* a_patterns, std::size_t a_count, std::uintptr_t* a_out, std::size_t* a_which, std::size_t a_max, std::size_t a_perPattern);
+// One pass over the memory for any of several 8-byte values: a_out[i] = where, a_value[i] = which value.
+std::size_t FindAnyQwordInProcess(const std::uint64_t* a_values, std::size_t a_count, std::uintptr_t* a_out, std::uint64_t* a_value, std::size_t a_max);
