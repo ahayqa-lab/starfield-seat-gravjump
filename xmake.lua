@@ -1,7 +1,7 @@
 -- include subprojects
 includes("lib/commonlibsf")
 
-set_project("starfield-seat-gravjump")
+set_project("SLP_ShipLaunch")
 set_version("0.1.0")
 set_license("GPL-3.0")
 set_languages("c++23")
@@ -21,17 +21,3 @@ target("SLP_ShipLaunch")
     add_headerfiles("SLP_ShipLaunch/src/**.h")
     add_includedirs("SLP_ShipLaunch/src", "shared/hudui")
     set_pcxxheader("SLP_ShipLaunch/src/pch.h")
-
--- the cockpit quick-time minigame and the arrival
-target("GravJumpQTE")
-    add_rules("commonlibsf.plugin", {
-        name = "GravJumpQTE",
-        author = "Ahay",
-        description = "Grav jump quick-time minigame: press 4 random WASD keys before the jump starts",
-    })
-    add_files("GravJumpQTE/src/**.cpp")
-    add_files("shared/hudui/*.cpp")
-    add_headerfiles("GravJumpQTE/src/**.h")
-    add_includedirs("GravJumpQTE/src", "shared/hudui")
-    set_pcxxheader("GravJumpQTE/src/pch.h")
-    add_syslinks("user32", "gdi32", "winmm", "gdiplus", "ole32")
