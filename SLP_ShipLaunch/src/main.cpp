@@ -3485,6 +3485,35 @@ namespace
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
 			}).detach();
+		} else if (a_config.scenario == "locations") {
+			// The places named like the markers: their records' three handle fields (+0xD8, +0xDC, +0xE8), read without any travel.
+			const auto handler = RE::TESDataHandler::GetSingleton();
+			const auto& all = handler->formArrays[std::to_underlying(RE::FormType::kLCTN)].formArray;
+			Report(std::format("locations: the data handler lists {} location record(s)", all.size()));
+			int shown = 0;
+			for (const auto& entry : all) {
+				if (!entry) {
+					continue;
+				}
+				const auto location = static_cast<RE::BGSLocation*>(entry.get());
+				const char* name = location->GetFullName();
+				if (!name || !*name) {
+					continue;
+				}
+				const std::string text = name;
+				if (text.find("Lodge") == std::string::npos && text.find("New Atlantis") == std::string::npos && text.find("MAST") == std::string::npos && text.find("Jemison") == std::string::npos) {
+					continue;
+				}
+				std::uint32_t h[3]{};
+				SafeRead(reinterpret_cast<std::uintptr_t>(location) + 0xD8, h[0]);
+				SafeRead(reinterpret_cast<std::uintptr_t>(location) + 0xDC, h[1]);
+				SafeRead(reinterpret_cast<std::uintptr_t>(location) + 0xE8, h[2]);
+				Report(std::format("locations: {:08X} '{}' editor id '{}' handles {:08X} {:08X} {:08X}", location->GetFormID(), text, location->GetFormEditorID() ? location->GetFormEditorID() : "", h[0], h[1], h[2]));
+				if (++shown >= 40) {
+					break;
+				}
+			}
+			Report(std::format("locations: {} matching record(s) shown", shown));
 		} else if (a_config.scenario == "findpath") {
 			// How do we get from the star map menu object to the marker elements without scanning the whole process? A breadth-first walk over the pointers
 			// (each object's first 0x400 bytes), looking for an object that starts with the BodyPOIDef element vtable; the pointer path to it is logged.
