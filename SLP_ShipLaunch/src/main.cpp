@@ -23,6 +23,7 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include "guard.h"
@@ -1011,6 +1012,30 @@ namespace
 			std::sort(planets.begin(), planets.end());
 			REX::INFO("Nearby list: {} planets and moons known", planets.size());
 		}
+		// Planets are named after their star ("Tau Ceti I", "Wolf II"): those are tried first, which finds the planet in a plot or two. Only a
+		// system whose planets are named otherwise (Sol: Mercury, Venus ...) falls back to trying every planet in turn.
+		static std::set<std::uint32_t> prefixTried;
+		if (prefixTried.insert(a_star).second) {
+			const auto prefix = DestinationName(a_star) + " ";
+			for (const auto id : planets) {
+				const auto it = g_names.find(id);
+				if (it == g_names.end() || it->second.rfind(prefix, 0) != 0) {
+					continue;
+				}
+				int        result = -1;
+				const auto legs = PlotRouteTo(id, result);
+				if (!legs.empty()) {
+					found.try_emplace(legs.back().system, id);
+					if (found.contains(a_star)) {
+						break;
+					}
+				}
+			}
+			if (const auto it = found.find(a_star); it != found.end()) {
+				REX::INFO("Nearby list: {} is reached through {} ({:08X}), by its name", DestinationName(a_star), DestinationName(it->second), it->second);
+				return it->second;
+			}
+		}
 		const auto began = Clock::now();
 		while (cursor < planets.size() && (a_unlimited || Clock::now() - began < std::chrono::microseconds(1500))) {  // a time budget (one route plot can take 20 ms), except when the jump is being started
 			int        result = -1;
@@ -1492,6 +1517,9 @@ namespace
 			index += SeatInput::TakeSelectionDelta();
 			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
 			g_panelSelected = list.empty() ? 0 : list[index].system;
+			if (g_panelSelected) {
+				PlanetOfSystem(g_panelSelected);  // finds the planet ahead of time (cheap by name; otherwise a little per tick), so starting the jump does no searching
+			}
 			for (const auto& n : list) {
 				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1 });
 			}
