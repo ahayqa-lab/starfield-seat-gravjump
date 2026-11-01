@@ -2029,29 +2029,61 @@ namespace
 		return out;
 	}
 
-	// The fast way: the pointer path from the star map object to the element array (found by the "findpath" scenario): menu +0x60 -> +0x40 -> +0x88, whose +0x8 and
-	// +0x1A8 point to elements; the elements lie in one array, 0x2E0 bytes apart.
+	// The fast way: a bounded breadth-first walk over the pointers from the star map object (each object's first 0x400 bytes) looking for marker elements. The
+	// elements lie in arrays (0x2E0 bytes apart): there are two (a group's markers and the planet's own list), reached by routes that differ from run to run,
+	// so no fixed path is used. The walk stops at a depth of 5, 150000 objects or a time budget.
 	std::atomic<std::uintptr_t> g_fetchMenu{ 0 };  // the star map object while it is open for reading (set by the UI thread)
 
 	std::vector<PlanetMarker> ReadMarkersFast()
 	{
 		std::vector<PlanetMarker> out;
-		std::uintptr_t            p = g_fetchMenu.load();
-		for (const std::size_t offset : { std::size_t(0x60), std::size_t(0x40), std::size_t(0x88) }) {
-			std::uint64_t next = 0;
-			if (!p || !SafeRead(p + offset, next)) {
-				return out;
-			}
-			p = static_cast<std::uintptr_t>(next);
-		}
-		std::uint64_t first = 0;
-		if (!p || !SafeRead(p + 0x8, first) || !first) {
+		const auto                menu = g_fetchMenu.load();
+		if (!menu) {
 			return out;
 		}
-		for (int k = -16; k <= 16; ++k) {
-			PlanetMarker m;
-			if (ParseMarkerElement(static_cast<std::uintptr_t>(first) + static_cast<std::ptrdiff_t>(k) * 0x2E0, m)) {
-				AddMarker(out, std::move(m));
+		const auto  began = Clock::now();
+		const auto  target = REL::Offset(0).address() + 0x4C93788;
+		const auto  moduleBase = REL::Offset(0).address();
+		struct Node
+		{
+			std::uintptr_t address;
+			int            depth;
+		};
+		std::vector<Node>                  queue;
+		std::unordered_set<std::uintptr_t> seen;
+		queue.reserve(160000);
+		seen.reserve(400000);
+		queue.push_back({ menu, 0 });
+		seen.insert(menu);
+		for (std::size_t n = 0; n < queue.size() && n < 150000; ++n) {
+			if ((n & 1023) == 0 && Clock::now() - began > std::chrono::milliseconds(900)) {
+				break;
+			}
+			std::uint64_t block[0x80]{};
+			if (!SafeRead(queue[n].address, block, sizeof(block))) {
+				continue;
+			}
+			if (block[0] == target) {
+				PlanetMarker m;
+				if (ParseMarkerElement(queue[n].address, m)) {
+					AddMarker(out, std::move(m));
+					for (int k = -12; k <= 12; ++k) {  // its neighbours in the same array
+						PlanetMarker neighbour;
+						if (k != 0 && ParseMarkerElement(queue[n].address + static_cast<std::ptrdiff_t>(k) * 0x2E0, neighbour)) {
+							AddMarker(out, std::move(neighbour));
+						}
+					}
+					continue;
+				}
+			}
+			if (queue[n].depth >= 5) {
+				continue;
+			}
+			for (std::size_t q = 0; q < 0x80; ++q) {
+				const auto v = block[q];
+				if (v > 0x10000 && v < 0x7FFFFFFE0000ull && (v & 7) == 0 && !(v >= moduleBase && v < moduleBase + 0x8000000) && seen.insert(static_cast<std::uintptr_t>(v)).second) {
+					queue.push_back({ static_cast<std::uintptr_t>(v), queue[n].depth + 1 });
+				}
 			}
 		}
 		return out;
@@ -2070,15 +2102,10 @@ namespace
 			std::vector<PlanetMarker> best;
 			int                       stable = 0;
 			const auto                began = Clock::now();
-			for (int i = 0; i < 120; ++i) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			for (int i = 0; i < 30; ++i) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(150));
 				auto read = ReadMarkersFast();
-				if (read.empty() && i >= 40 && i % 20 == 0) {
-					read = ReadMarkersFromOpenMap();  // the fast path found nothing for 4 s: one slow scan
-				}
-				if (i % 5 == 0 || !read.empty()) {
-					REX::INFO("Landing sites: poll {} after {} ms: {} marker(s)", i + 1, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count(), read.size());
-				}
+				REX::INFO("Landing sites: poll {} after {} ms: {} marker(s)", i + 1, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count(), read.size());
 				if (!read.empty() && read.size() == best.size()) {
 					++stable;
 				} else {
@@ -3458,7 +3485,7 @@ namespace
 					std::vector<Node>                nodes{ { menuAddress, -1, 0, 0 } };
 					std::unordered_set<std::uintptr_t> seen{ menuAddress };
 					int                              found = 0;
-					for (std::size_t n = 0; n < nodes.size() && n < 40000 && found < 4; ++n) {
+					for (std::size_t n = 0; n < nodes.size() && n < 400000 && found < 40; ++n) {
 						std::uint64_t block[0x80]{};  // 0x400 bytes
 						if (!SafeRead(nodes[n].address, block, sizeof(block))) {
 							continue;
@@ -3468,7 +3495,9 @@ namespace
 							for (int k = static_cast<int>(n); k > 0; k = nodes[k].parent) {
 								path = std::format(" -> +{:X}", nodes[k].offset) + path;
 							}
-							Report(std::format("findpath: FOUND an element at {:X}, depth {}, path from the menu:{}", nodes[n].address, nodes[n].depth, path));
+							PlanetMarker who;
+							const bool   real = ParseMarkerElement(nodes[n].address, who);
+							Report(std::format("findpath: FOUND an element at {:X} ({}), depth {}, path from the menu:{}", nodes[n].address, real ? who.name : "not a filled element", nodes[n].depth, path));
 							++found;
 							continue;
 						}
