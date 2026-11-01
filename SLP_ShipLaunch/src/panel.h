@@ -24,4 +24,5 @@ namespace Panel
 
 	void Update(const State& a_state);  // creates / redraws / hides; cheap when nothing changed
 	void Forget();                      // the HUD is closing or new: drop the records without touching it
+	void Frame();                       // every UI frame: keeps the opening animation smooth between the plugin's own (25 Hz) updates
 }

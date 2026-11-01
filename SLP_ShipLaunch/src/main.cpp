@@ -1711,6 +1711,7 @@ namespace
 		static Clock::time_point s_last{};
 		const auto               now = Clock::now();
 		if (now - s_last < std::chrono::milliseconds(40)) {  // 25 readings a second are plenty
+			Panel::Frame();  // ... but the list's opening animation is drawn on every frame
 			return;
 		}
 		s_last = now;

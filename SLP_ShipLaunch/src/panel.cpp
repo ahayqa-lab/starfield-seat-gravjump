@@ -1,8 +1,10 @@
 #include "panel.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <format>
+#include <random>
 
 #include "hudui.h"
 
@@ -10,6 +12,8 @@ namespace Panel
 {
 	namespace
 	{
+		using Clock = std::chrono::steady_clock;
+
 		constexpr std::uint32_t kOrange = 0xFF7A1A;
 		constexpr std::uint32_t kAlert = 0xFF3A2A;
 		constexpr double        kX = 90.0;       // stage coordinates
@@ -18,13 +22,158 @@ namespace Panel
 		constexpr double        kRow = 24.0;
 		constexpr int           kShown = 9;       // rows visible at once
 
+		// The opening animation (designed in Blender first; times below are the preview's seconds, played kSpeed times faster): a disc of outlined
+		// triangles grows from the middle of the list's box and flips into place, some tumble again, then they shrink away from the middle out while
+		// the list fades in from the middle out and its frame flashes a halo that settles.
+		constexpr double kSpeed = 1.3;
+		constexpr double kEnd = 3.2;       // the animation is over
+		constexpr double kUiIn = 0.95;     // the list starts to appear
+		constexpr double kUiFull = 1.95;
+		constexpr double kTriSide = 48.0;  // 0.40 of the preview's units (1 unit = 120 stage units)
+		constexpr double kTriBase = 0.84;  // resting scale: a gap between neighbours
+		constexpr double kPi = 3.14159265358979;
+
 		HudUi::Layer& Layer()
 		{
 			static auto* layer = new HudUi::Layer;  // never destroyed at exit (see prompt.cpp)
 			return *layer;
 		}
+		HudUi::Layer& Tris()
+		{
+			static auto* layer = new HudUi::Layer;
+			return *layer;
+		}
 		State g_drawn;
+		State g_last;
 		bool  g_visible = false;
+		bool  g_animating = false;
+		Clock::time_point g_animStart{};
+
+		struct Tri
+		{
+			double        cx, cy;      // resting centre (layer coordinates)
+			bool          up;
+			double        t0, dur;     // arrival
+			double        ox, oy;      // where it starts (nearer the middle)
+			bool          second;      // a second tumble
+			double        t2, d2;
+			double        tl0;         // departure
+			std::uint32_t color;
+		};
+		std::vector<Tri> g_tris;
+
+		double PanelHeight(const State& a_state)
+		{
+			const int count = static_cast<int>(a_state.rows.size());
+			const int first = std::clamp(a_state.selected - kShown / 2, 0, std::max(0, count - kShown));
+			const int last = std::min(count, first + kShown);
+			return 56.0 + kRow * (last - first) + 44.0;
+		}
+
+		double Smooth(double u)
+		{
+			u = std::clamp(u, 0.0, 1.0);
+			return u * u * (3.0 - 2.0 * u);
+		}
+
+		// The triangles tile the list's own rectangle; only whole triangles that fit inside it are used.
+		void BuildTris(double a_w, double a_h)
+		{
+			g_tris.clear();
+			std::mt19937                           rng(7);
+			std::uniform_real_distribution<double> rnd(0.0, 1.0);
+			constexpr std::uint32_t                palette[] = { 0xFF7A1A, 0xFF9B30, 0xFFB250, 0xF36418, 0xFFCB7C };
+			const double                           S = kTriSide;
+			const double                           H = S * 0.8660254;
+			const double                           pad = 8.4;
+			const double                           mx = a_w / 2, my = a_h / 2;
+			const double                           rmax = 0.5 * std::hypot(a_w, a_h);
+			const int                              cols = static_cast<int>((a_w - 2 * pad) / (S / 2)) - 1;
+			const int                              rows = static_cast<int>((a_h - 2 * pad) / H);
+			const double                           usedW = (cols + 1) * (S / 2);
+			const double                           usedH = rows * H;
+			const double                           ox = mx - usedW / 2 + S / 2;
+			const double                           oy = my - usedH / 2;
+			for (int j = 0; j < rows; ++j) {
+				for (int k = 0; k < cols; ++k) {
+					const bool   up = (k + j) % 2 == 0;
+					const double cx = ox + k * (S / 2);
+					const double cy = oy + j * H + (up ? 2 * H / 3 : H / 3);
+					const double top = up ? cy - 2 * H / 3 : cy - H / 3;
+					const double bottom = up ? cy + H / 3 : cy + 2 * H / 3;
+					if (cx - S / 2 < pad || cx + S / 2 > a_w - pad || top < pad || bottom > a_h - pad) {
+						continue;
+					}
+					Tri t{};
+					t.cx = cx;
+					t.cy = cy;
+					t.up = up;
+					const double dist = std::hypot(cx - mx, cy - my) / rmax;
+					t.t0 = 0.05 + 0.80 * dist + rnd(rng) * 0.10;
+					t.dur = 0.30 + rnd(rng) * 0.12;
+					t.ox = (mx - cx) * 0.65;
+					t.oy = (my - cy) * 0.65;
+					const double tEnd = t.t0 + t.dur;
+					t.second = rnd(rng) < 0.7;
+					double after = tEnd;
+					if (t.second) {
+						t.t2 = std::max(tEnd + 0.02, 0.9 + 0.5 * dist + rnd(rng) * 0.25);
+						t.d2 = 0.22 + rnd(rng) * 0.15;
+						after = t.t2 + t.d2;
+					}
+					t.tl0 = std::max(1.55 + 0.75 * dist + rnd(rng) * 0.08, after + 0.03);
+					t.color = palette[static_cast<int>(rnd(rng) * 5.0) % 5];
+					g_tris.push_back(t);
+				}
+			}
+		}
+
+		void DrawTris(double a_tp)
+		{
+			Tris().Clear();
+			const double S = kTriSide;
+			const double H = S * 0.8660254;
+			for (const auto& t : g_tris) {
+				double sc = 0.0, flip = 1.0, px = 0.0, py = 0.0;
+				if (a_tp < t.t0) {
+					continue;
+				}
+				const double tEnd = t.t0 + t.dur;
+				if (a_tp < tEnd) {  // arrival: grows from the middle, flipping once
+					const double e = Smooth((a_tp - t.t0) / t.dur);
+					sc = kTriBase * e;
+					flip = std::cos(kPi + kPi * e);
+					px = t.ox * (1.0 - e);
+					py = t.oy * (1.0 - e);
+				} else {
+					sc = kTriBase;
+					flip = 1.0;
+					if (t.second && a_tp >= t.t2 && a_tp < t.t2 + t.d2) {  // a second tumble
+						const double u = (a_tp - t.t2) / t.d2;
+						sc = kTriBase * (1.0 - 0.7 * std::sin(kPi * u));
+						flip = std::cos(2 * kPi * Smooth(u));
+					}
+					if (a_tp >= t.tl0) {  // departure: shrinks away
+						const double e = Smooth((a_tp - t.tl0) / 0.25);
+						sc = kTriBase * (1.0 - e);
+						flip = std::cos(kPi * e);
+						if (e >= 1.0) {
+							continue;
+						}
+					}
+				}
+				if (sc < 0.01) {
+					continue;
+				}
+				const double dy1 = t.up ? -2 * H / 3 : 2 * H / 3;
+				const double dy2 = t.up ? H / 3 : -H / 3;
+				const double cx = t.cx + px;
+				const double cy = t.cy + py;
+				const HudUi::Poly pts = { { cx, cy + dy1 * sc * flip }, { cx - S / 2 * sc, cy + dy2 * sc * flip }, { cx + S / 2 * sc, cy + dy2 * sc * flip } };
+				Tris().StrokePolygon(5.0, t.color, 0.16, pts, true);  // the soft glow
+				Tris().StrokePolygon(2.0, t.color, 1.0, pts, true);   // the line
+			}
+		}
 
 		bool Same(const State& a, const State& b)
 		{
@@ -39,39 +188,71 @@ namespace Panel
 			return true;
 		}
 
-		void Draw(const State& a_state)
+		// a_tp: the animation's time in preview seconds, or a negative number for the finished list
+		void Draw(const State& a_state, double a_tp)
 		{
 			Layer().Clear();
-			const int count = static_cast<int>(a_state.rows.size());
-			const int first = std::clamp(a_state.selected - kShown / 2, 0, std::max(0, count - kShown));
-			const int last = std::min(count, first + kShown);
-			const double height = 56.0 + kRow * (last - first) + 44.0;
-			Layer().FillRect(0x000000, 0.45, 0, 0, kWidth, height);
-			Layer().OutlineRect(1.5, kOrange, 0.9, 0, 0, kWidth, height);
-			Layer().Text("NEARBY SYSTEMS", 16, 20, 11, kOrange, 0, 1.0);
-			Layer().Text(std::format("{} IN RANGE", count), kWidth - 16, 20, 8, kOrange, 2, 0.7);
+			const bool   animated = a_tp >= 0.0;
+			const int    count = static_cast<int>(a_state.rows.size());
+			const int    first = std::clamp(a_state.selected - kShown / 2, 0, std::max(0, count - kShown));
+			const int    last = std::min(count, first + kShown);
+			const double height = PanelHeight(a_state);
+			const double mx = kWidth / 2, my = height / 2;
+			const double diag = 0.5 * std::hypot(kWidth, height);
+
+			// how far each part of the list has faded in: from the middle out
+			const auto textFade = [&](double x, double y) {
+				if (!animated) {
+					return 1.0;
+				}
+				const double delay = 0.65 * std::min(1.0, std::hypot(x - mx, y - my) / diag);
+				return std::clamp((a_tp - (kUiIn + 0.1 + delay)) / 0.45, 0.0, 1.0);
+			};
+			const double glassFade = animated ? std::clamp((a_tp - kUiIn) / (kUiFull - kUiIn), 0.0, 1.0) : 1.0;
+			double       halo = 0.16;
+			if (animated) {
+				if (a_tp < kUiIn) {
+					halo = 0.0;
+				} else if (a_tp < kUiIn + 0.3) {
+					halo = 0.55 * (a_tp - kUiIn) / 0.3;
+				} else {
+					halo = 0.55 - (0.55 - 0.16) * std::clamp((a_tp - (kUiIn + 0.3)) / (kUiFull + 0.35 - (kUiIn + 0.3)), 0.0, 1.0);
+				}
+			}
+
+			Layer().FillRect(0x000000, 0.45 * glassFade, 0, 0, kWidth, height);
+			if (halo > 0.001) {  // the glow around the frame: two soft outlines outside it
+				Layer().OutlineRect(7.0, kOrange, 0.55 * halo, -5, -5, kWidth + 10, height + 10);
+				Layer().OutlineRect(3.5, kOrange, 0.9 * halo, -2.5, -2.5, kWidth + 5, height + 5);
+			}
+			Layer().OutlineRect(1.5, kOrange, 0.9 * glassFade, 0, 0, kWidth, height);
+			Layer().Text("NEARBY SYSTEMS", 16, 20, 11, kOrange, 0, textFade(16, 20));
+			Layer().Text(std::format("{} IN RANGE", count), kWidth - 16, 20, 8, kOrange, 2, 0.7 * textFade(kWidth - 16, 20));
 			for (int i = first; i < last; ++i) {
 				const auto&  row = a_state.rows[i];
 				const double y = 48.0 + kRow * (i - first);
 				const auto   ink = row.status == 0 ? kOrange : kAlert;
+				const double f = textFade(mx, y + 9);
 				if (i == a_state.selected) {
-					Layer().FillRect(kOrange, 0.22, 8, y - 2, kWidth - 16, kRow - 2);
-					Layer().OutlineRect(1.2, kOrange, 0.95, 8, y - 2, kWidth - 16, kRow - 2);
+					Layer().FillRect(kOrange, 0.22 * f, 8, y - 2, kWidth - 16, kRow - 2);
+					Layer().OutlineRect(1.2, kOrange, 0.95 * f, 8, y - 2, kWidth - 16, kRow - 2);
 				}
-				Layer().Text(row.name, 18, y + 9, 9, ink, 0, i == a_state.selected ? 1.0 : 0.75);
-				Layer().Text(std::format("{:.1f} LY", row.distance), kWidth - 18, y + 9, 8, ink, 2, 0.8);
+				Layer().Text(row.name, 18, y + 9, 9, ink, 0, (i == a_state.selected ? 1.0 : 0.75) * f);
+				Layer().Text(std::format("{:.1f} LY", row.distance), kWidth - 18, y + 9, 8, ink, 2, 0.8 * f);
 			}
 			if (first > 0) {
-				Layer().Text("^", kWidth * 0.5, 40, 8, kOrange, 1, 0.6);
+				Layer().Text("^", kWidth * 0.5, 40, 8, kOrange, 1, 0.6 * textFade(mx, 40));
 			}
 			if (last < count) {
-				Layer().Text("v", kWidth * 0.5, 50.0 + kRow * (last - first), 8, kOrange, 1, 0.6);
+				Layer().Text("v", kWidth * 0.5, 50.0 + kRow * (last - first), 8, kOrange, 1, 0.6 * textFade(mx, 50.0 + kRow * (last - first)));
 			}
-			const bool blocked = a_state.note.starts_with("NOT");
-			const auto ink = blocked ? kAlert : kOrange;
-			Layer().Text(a_state.note, 16, height - 28, 9, ink, 0, 0.95);
+			const bool   blocked = a_state.note.starts_with("NOT");
+			const auto   ink = blocked ? kAlert : kOrange;
+			const double fNote = textFade(16, height - 28);
+			Layer().Text(a_state.note, 16, height - 28, 9, ink, 0, 0.95 * fNote);
 			// the hold bar: fills while the key is held
-			Layer().OutlineRect(1.2, ink, 0.8, 16, height - 16, kWidth - 32, 8);
+			const double fBar = animated ? std::clamp((a_tp - (kUiIn + 0.5)) / 0.45, 0.0, 1.0) : 1.0;
+			Layer().OutlineRect(1.2, ink, 0.8 * fBar, 16, height - 16, kWidth - 32, 8);
 			if (a_state.hold > 0.0f) {
 				Layer().FillRect(ink, 0.8, 17, height - 15, (kWidth - 34) * std::min(1.0f, a_state.hold), 6);
 			}
@@ -81,7 +262,9 @@ namespace Panel
 	void Forget()
 	{
 		Layer().Forget();
+		Tris().Forget();
 		g_visible = false;
+		g_animating = false;
 		g_drawn = {};
 	}
 
@@ -93,23 +276,68 @@ namespace Panel
 		} frameEnd;
 
 		if (!a_state.open || a_state.rows.empty() || !HudUi::Attach()) {
-			if (g_visible && HudUi::Attached() && Layer().Valid()) {
-				Layer().SetVisible(false);
+			if (g_visible && HudUi::Attached()) {
+				if (Layer().Valid()) {
+					Layer().SetVisible(false);
+				}
+				if (Tris().Valid()) {
+					Tris().SetVisible(false);
+				}
 			}
 			g_visible = false;
+			g_animating = false;
+			return;
+		}
+		if (!Tris().Valid() && !Tris().Create("SLP_UI_NearbyTris")) {  // created first, so it lies under the list
 			return;
 		}
 		if (!Layer().Valid() && !Layer().Create("SLP_UI_Nearby")) {
 			return;
 		}
+		g_last = a_state;
+		if (!g_visible) {  // it has just opened: the animation starts
+			g_animating = true;
+			g_animStart = Clock::now();
+			BuildTris(kWidth, PanelHeight(a_state));
+			Layer().SetPosition(kX, kY);
+			Tris().SetPosition(kX, kY);
+		}
+		if (g_animating) {
+			const double tp = std::chrono::duration<double>(Clock::now() - g_animStart).count() * kSpeed;
+			if (tp < kEnd) {
+				DrawTris(tp);
+				Draw(a_state, tp);
+				g_drawn = a_state;
+				if (!g_visible) {
+					Layer().SetVisible(true);
+					Tris().SetVisible(true);
+					g_visible = true;
+				}
+				return;
+			}
+			g_animating = false;  // over: the triangles go, the finished list stays
+			Tris().Clear();
+			Tris().SetVisible(false);
+			Draw(a_state, -1.0);
+			g_drawn = a_state;
+			return;
+		}
 		if (!g_visible || !Same(a_state, g_drawn)) {
 			Layer().SetPosition(kX, kY);
-			Draw(a_state);
+			Draw(a_state, -1.0);
 			g_drawn = a_state;
 		}
 		if (!g_visible) {
 			Layer().SetVisible(true);
 			g_visible = true;
+		}
+	}
+
+	// Called every UI frame (the plugin's own update runs at 25 Hz): keeps the opening animation smooth.
+	void Frame()
+	{
+		if (g_animating && g_visible) {
+			Update(g_last);
 		}
 	}
 }
