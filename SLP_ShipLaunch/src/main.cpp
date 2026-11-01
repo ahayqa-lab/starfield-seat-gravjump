@@ -1545,15 +1545,15 @@ namespace
 		}
 		const auto& cam = camera->cameraRoot->world;
 		const auto  forward = cam.rotate * RE::NiPoint3{ 1, 0, 0 };
-		const auto  left = cam.rotate * RE::NiPoint3{ 0, 1, 0 };
+		const auto  right = cam.rotate * RE::NiPoint3{ 0, 1, 0 };  // measured: the camera's Y axis points to the player's right
 		const auto  up = cam.rotate * RE::NiPoint3{ 0, 0, 1 };
 		const float down = config.down * 0.0174533f;
 		const float side = config.side * 0.0174533f;
 		const float cd = std::cos(down), sd = std::sin(down), cs = std::cos(side), ss = std::sin(side);
 		RE::NiPoint3 world{
-			cam.translate.x + config.distance * (cd * (cs * forward.x - ss * left.x) - sd * up.x),
-			cam.translate.y + config.distance * (cd * (cs * forward.y - ss * left.y) - sd * up.y),
-			cam.translate.z + config.distance * (cd * (cs * forward.z - ss * left.z) - sd * up.z)
+			cam.translate.x + config.distance * (cd * (cs * forward.x + ss * right.x) - sd * up.x),
+			cam.translate.y + config.distance * (cd * (cs * forward.y + ss * right.y) - sd * up.y),
+			cam.translate.z + config.distance * (cd * (cs * forward.z + ss * right.z) - sd * up.z)
 		};
 		const auto local = shipRoot->world.rotate.Transpose() * (world - shipRoot->world.translate);
 		const auto head = shipRoot->world.rotate.Transpose() * (cam.translate - shipRoot->world.translate);
@@ -1642,6 +1642,9 @@ namespace
 		float tanHalf = std::tan(s_iniFov * 0.5f * 0.0174533f);  // horizontal
 		if (const auto camera = GetSceneCamera()) {
 			const auto& f = camera->viewFrustum;
+			if (f.right > 0.5f && f.right < 3.0f) {
+				tanHalf = f.right;  // the frustum's half width at distance 1 (measured 1.2002, i.e. a 100 degree field of view)
+			}
 			static bool s_said = false;
 			if (!s_said) {
 				s_said = true;
@@ -1652,13 +1655,13 @@ namespace
 		const auto  p = root->world.rotate * a_local;
 		const RE::NiPoint3 d{ root->world.translate.x + p.x - cam.translate.x, root->world.translate.y + p.y - cam.translate.y, root->world.translate.z + p.z - cam.translate.z };
 		const auto         forward = cam.rotate * RE::NiPoint3{ 1, 0, 0 };
-		const auto         left = cam.rotate * RE::NiPoint3{ 0, 1, 0 };
+		const auto         right = cam.rotate * RE::NiPoint3{ 0, 1, 0 };  // the camera's Y axis points to the player's right
 		const auto         up = cam.rotate * RE::NiPoint3{ 0, 0, 1 };
 		const float        f = d.x * forward.x + d.y * forward.y + d.z * forward.z;
-		const float        l = d.x * left.x + d.y * left.y + d.z * left.z;
+		const float        r = d.x * right.x + d.y * right.y + d.z * right.z;
 		const float        u = d.x * up.x + d.y * up.y + d.z * up.z;
 		if (f > 0.01f) {
-			const float ndcX = -(l / f) / tanHalf;                       // right is positive
+			const float ndcX = (r / f) / tanHalf;                        // right is positive
 			const float ndcY = (u / f) / (tanHalf * (1080.0f / 1920.0f));  // up is positive
 			if (ndcX > -1.6f && ndcX < 1.6f && ndcY > -1.6f && ndcY < 1.6f) {
 				a_x = (ndcX * 0.5 + 0.5) * 1920.0;
@@ -1671,7 +1674,7 @@ namespace
 		if (s_lines < 12 && Clock::now() - s_at > std::chrono::seconds(2)) {  // a short trace: why the beam is not drawn
 			++s_lines;
 			s_at = Clock::now();
-			REX::INFO("Projector anchor is off screen: forward {:.3f} left {:.3f} up {:.3f} (camera space, units)", f, l, u);
+			REX::INFO("Projector anchor is off screen: forward {:.3f} right {:.3f} up {:.3f} (camera space, units)", f, r, u);
 		}
 		return false;
 	}
