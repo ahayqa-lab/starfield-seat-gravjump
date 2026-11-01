@@ -1879,6 +1879,58 @@ namespace
 		REX::INFO("Watch result: {}", report);
 	}
 
+	// Unattended survey (autotest scenario "objsurvey", no menu needed): the planet system's permanent objects are found by their vtables and dumped; each one's
+	// memory is also checked for a vector of 0x80-byte marker records at +0x168 (the layout the star map's refresh function reads).
+	void SurveyPersistentObjects()
+	{
+		struct Kind
+		{
+			const char* name;
+			std::size_t vtable;
+		};
+		static const Kind kinds[] = { { "BGSPlanet::SurfaceMapModule", 0x4B3E4D8 }, { "StarMap::SurfaceMapState", 0x4C99A00 }, { "BGSPlanet::IModule", 0x4B3CEA8 } };
+		const auto     base = REL::Offset(0).address();
+		std::uint64_t  values[std::size(kinds)]{};
+		for (std::size_t i = 0; i < std::size(kinds); ++i) {
+			values[i] = base + kinds[i].vtable;
+		}
+		static std::uintptr_t hits[64];
+		static std::uint64_t  which[64];
+		const auto            n = FindAnyQwordInProcess(values, std::size(kinds), hits, which, 64);
+		REX::INFO("Object survey: {} object(s) found", n);
+		for (std::size_t k = 0; k < std::size(kinds); ++k) {
+			int count = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				if (which[i] == values[k]) {
+					++count;
+				}
+			}
+			REX::INFO("Object survey: {} x {}", count, kinds[k].name);
+			int shown = 0;
+			for (std::size_t i = 0; i < n && shown < 3; ++i) {
+				if (which[i] != values[k]) {
+					continue;
+				}
+				++shown;
+				std::uint64_t begin = 0, end = 0;
+				SafeRead(hits[i] + 0x168, begin);
+				SafeRead(hits[i] + 0x170, end);
+				const bool looks = begin > 0x10000 && end > begin && (end - begin) % 0x80 == 0 && (end - begin) / 0x80 < 200;
+				REX::INFO("Object survey: {} at {:X}: vector at +0x168 begin {:X} end {:X}{}", kinds[k].name, hits[i], begin, end,
+					looks ? std::format(" -> LOOKS LIKE {} marker record(s)", (end - begin) / 0x80) : "");
+				if (k < 2 || looks) {
+					DumpAround(hits[i], 0, 0x100, kinds[k].name);
+				}
+				if (looks) {
+					for (std::uint64_t r = begin; r < end && r < begin + 0x80 * 12; r += 0x80) {
+						DumpAround(r, 0, 0x80, "a marker record");
+					}
+				}
+			}
+		}
+		REX::INFO("Object survey ends");
+	}
+
 	void StartDevKeys()
 	{
 		bool        enabled = false;
@@ -3126,6 +3178,8 @@ namespace
 					Report(std::format("CheckGravJump -> {} (fuel needed {:.1f}, distance {:.2f})", check(ship, &route, &info, 0, false, false), info.fuelNeeded, info.distance));
 				}
 			}
+		} else if (a_config.scenario == "objsurvey") {
+			std::thread([] { SurveyPersistentObjects(); }).detach();
 		} else if (a_config.scenario == "prompt") {
 			const auto it = a_config.options.find("mission");
 			g_promptDebug = it != a_config.options.end() && it->second == "1" ? 2 : 1;
