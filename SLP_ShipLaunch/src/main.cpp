@@ -27,6 +27,7 @@
 
 #include "guard.h"
 #include "hudui.h"
+#include "panel.h"
 #include "prompt.h"
 #include "safemem.h"
 #include "seatinput.h"
@@ -985,6 +986,45 @@ namespace
 		return entry;
 	}
 
+	// --- Jumping to a neighbouring system from the list ---
+	std::atomic<std::uint32_t> g_selectedSystem{ 0 };  // the star picked in the nearby list while it is open (0: none)
+
+	// The route builder needs a planet to go to, so a system is reached through one of its planets: the first one found. The planets are tried a few
+	// per call (every one the builder reaches also tells which system it belongs to), so no single call costs much.
+	std::uint32_t PlanetOfSystem(std::uint32_t a_star)
+	{
+		static std::map<std::uint32_t, std::uint32_t> found;
+		static std::vector<std::uint32_t>             planets;
+		static bool                                   built = false;
+		static std::size_t                            cursor = 0;
+		if (const auto it = found.find(a_star); it != found.end()) {
+			return it->second;
+		}
+		if (!built) {
+			built = true;
+			for (const auto& entry : g_names) {
+				const auto form = RE::TESForm::LookupByID(entry.first);
+				if (form && form->GetFormType() == RE::FormType::kPNDT) {
+					planets.push_back(entry.first);
+				}
+			}
+			std::sort(planets.begin(), planets.end());
+			REX::INFO("Nearby list: {} planets and moons known", planets.size());
+		}
+		for (int n = 0; n < 25 && cursor < planets.size(); ++n, ++cursor) {
+			int        result = -1;
+			const auto legs = PlotRouteTo(planets[cursor], result);
+			if (!legs.empty()) {
+				found.try_emplace(legs.back().system, planets[cursor]);
+			}
+		}
+		if (const auto it = found.find(a_star); it != found.end()) {
+			REX::INFO("Nearby list: {} is reached through {} ({:08X})", DestinationName(a_star), DestinationName(it->second), it->second);
+			return it->second;
+		}
+		return 0;
+	}
+
 	struct JumpTarget
 	{
 		std::uint32_t         destination{ 0 };  // where the jump is meant to end up (planet / star ID)
@@ -1006,6 +1046,19 @@ namespace
 				*a_why = std::move(a_text);
 			}
 		};
+		if (const auto system = g_selectedSystem.load()) {  // the list is open (looking left): the picked system
+			const auto planet = PlanetOfSystem(system);
+			if (!planet) {
+				why("looking for a planet to go to in the picked system");
+				return std::nullopt;
+			}
+			const auto& route = GetPlottedRoute(planet);
+			if (route.legs.empty()) {
+				why(std::format("no jump route to {} (route builder result {})", DestinationName(system), route.result));
+				return std::nullopt;
+			}
+			return JumpTarget{ planet, route.legs, DestinationName(system), false };
+		}
 		static Clock::time_point s_lastFocus = Clock::now();
 		const auto               now = Clock::now();
 		const bool               mission = a_bar.missionShown;
@@ -1168,7 +1221,10 @@ namespace
 			return;
 		}
 		const auto routeFlag = reinterpret_cast<std::uint8_t*>(REL::Offset(kRouteStartingFlag).address());
-		const auto bar = GetHudBar();
+		auto bar = GetHudBar();
+		if (!bar && g_selectedSystem.load()) {
+			bar = HudUi::PromptBar{};  // free look hides part of the HUD: a system picked in the list needs no reading of it
+		}
 		const auto target = bar ? ResolveJumpTarget(*bar) : std::nullopt;
 		if (!target) {
 			REX::INFO("Seat jump: ignored, nothing to jump to now (HUD prompts: {})", !bar ? "no fresh reading of the HUD" : bar->labels.empty() ? "none" : bar->labels);
@@ -1327,39 +1383,111 @@ namespace
 		}
 	}
 
-	// Logs the camera's three axes in the ship's frame whenever they change (the free look in the pilot seat is not a camera state, so how far the
-	// head is turned has to come from the camera's rotation against the ship's).
-	void LogCameraAgainstShip(RE::TESObjectREFR* a_ship)
+	// How far the head is turned in the pilot seat (free look), in degrees from the ship's nose (negative: left). The camera never changes state in
+	// free look; its rotation against the ship's is what changes. Measured in play: the camera's X axis points where it looks.
+	bool GetHeadYaw(RE::TESObjectREFR* a_ship, float& a_yaw)
 	{
-		const auto camera = RE::PlayerCamera::GetSingleton();
+		const auto      camera = RE::PlayerCamera::GetSingleton();
 		RE::NiAVObject* shipRoot = nullptr;
 		{
 			auto data = a_ship->loadedData.LockRead();
 			shipRoot = *data ? (*data)->data3D.get() : nullptr;
 		}
 		if (!camera || !camera->cameraRoot || !shipRoot) {
+			return false;
+		}
+		const auto look = shipRoot->world.rotate.Transpose() * (camera->cameraRoot->world.rotate * RE::NiPoint3{ 1, 0, 0 });
+		a_yaw = std::atan2(look.x, look.y) * 57.29578f;
+		static float s_last = 1000.0f;
+		static int   s_lines = 0;
+		if (std::fabs(a_yaw - s_last) > 10.0f && s_lines < 60) {  // a bounded trace for checking the numbers
+			++s_lines;
+			s_last = a_yaw;
+			REX::INFO("Head yaw {:.0f} degrees from the ship's nose", a_yaw);
+		}
+		return true;
+	}
+
+	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
+	bool              g_panelOpen = false;  // game thread only
+	bool              g_headRestSet = false;
+	float             g_headRest = 0.0f;    // the yaw of the normal view, taken when the player sits down
+	Clock::time_point g_headLastAtHelm{};
+	std::uint32_t     g_panelSelected = 0;
+	constexpr float   kLightYearsPerParsec = 3.2616f;
+	constexpr float   kOpenDegrees = 25.0f;   // the head is turned this far left: the list opens
+	constexpr float   kCloseDegrees = 15.0f;  // ... and closes again below this
+
+	// Game thread, at the helm: opens the list when the head is turned left, moves its selection with the wheel, publishes what to draw.
+	void UpdatePanel(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
+	{
+		const auto now = Clock::now();
+		if (now - g_headLastAtHelm > std::chrono::seconds(2)) {
+			g_headRestSet = false;  // just sat down: the first reading is the normal view
+		}
+		g_headLastAtHelm = now;
+		float yaw = 0.0f;
+		if (!GetHeadYaw(a_ship, yaw)) {
 			return;
 		}
-		const auto  inverse = shipRoot->world.rotate.Transpose();
-		const auto& cam = camera->cameraRoot->world.rotate;
-		const RE::NiPoint3 axes[3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
-		float              now[9];
-		for (int i = 0; i < 3; ++i) {
-			const auto v = inverse * (cam * axes[i]);
-			now[i * 3] = v.x;
-			now[i * 3 + 1] = v.y;
-			now[i * 3 + 2] = v.z;
+		if (!g_headRestSet) {
+			g_headRestSet = true;
+			g_headRest = yaw;
+			REX::INFO("Head: normal view at {:.0f} degrees", yaw);
 		}
-		static float s_last[9]{};
-		static int   s_lines = 0;
-		float        change = 0;
-		for (int i = 0; i < 9; ++i) {
-			change = std::max(change, std::fabs(now[i] - s_last[i]));
+		float left = g_headRest - yaw;
+		if (left > 180.0f) {
+			left -= 360.0f;
+		} else if (left < -180.0f) {
+			left += 360.0f;
 		}
-		if (change > 0.08f && s_lines < 200) {
-			++s_lines;
-			std::copy(now, now + 9, s_last);
-			REX::INFO("Camera vs ship: camX ({:.2f} {:.2f} {:.2f}) camY ({:.2f} {:.2f} {:.2f}) camZ ({:.2f} {:.2f} {:.2f})", now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8]);
+		if (!g_panelOpen && left > kOpenDegrees) {
+			g_panelOpen = true;
+		} else if (g_panelOpen && left < kCloseDegrees) {
+			g_panelOpen = false;
+		}
+		SeatInput::Listen(g_panelOpen);
+		Panel::State state;
+		if (g_panelOpen) {
+			std::vector<Neighbour> list;
+			{
+				std::scoped_lock lock{ g_nearbyLock };
+				for (const auto& n : g_nearby) {
+					if (n.distance * kLightYearsPerParsec >= 0.2f) {  // the companion star of the ship's own system is not a place to jump to
+						list.push_back(n);
+					}
+				}
+			}
+			int index = 0;
+			for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+				if (list[i].system == g_panelSelected) {
+					index = i;
+				}
+			}
+			index += SeatInput::TakeSelectionDelta();
+			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
+			g_panelSelected = list.empty() ? 0 : list[index].system;
+			for (const auto& n : list) {
+				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1 });
+			}
+			state.open = !list.empty();
+			state.selected = index;
+			state.note = list.empty() ? "" : list[index].result == 0 ? "HOLD " + SeatInput::KeyLabel() + " TO JUMP" : "NOT ENOUGH FUEL";
+		}
+		g_selectedSystem = state.open ? g_panelSelected : 0;
+		std::scoped_lock lock{ a_lock };
+		g_panelState = std::move(state);
+	}
+
+	// Not at the helm (or a jump runs): the list is closed.
+	void ClosePanel(std::mutex& a_lock)
+	{
+		if (g_panelOpen || g_selectedSystem.load()) {
+			g_panelOpen = false;
+			g_selectedSystem = 0;
+			SeatInput::Listen(false);
+			std::scoped_lock lock{ a_lock };
+			g_panelState = {};
 		}
 	}
 
@@ -1407,6 +1535,7 @@ namespace
 	{
 		Prompt::State wanted;
 		std::string   why;  // why nothing is shown, for the log
+		bool          panelHandled = false;
 		if (!g_promptDebug.load()) {
 			const char* helmWhy = "";
 			if (!IsGameplayReady()) {
@@ -1417,14 +1546,19 @@ namespace
 				why = "a grav jump is in progress";  // the game's jump state values drop back to idle during the tunnel; its stage events are the reliable signal
 			} else if (const auto ship = GetHelmShip(true, &helmWhy)) {
 				LogCameraState();
-				LogCameraAgainstShip(ship);
+				UpdatePanel(ship, g_hudShare);
+				panelHandled = true;
 				static Clock::time_point s_scanned{};
 				if (Clock::now() - s_scanned > std::chrono::seconds(2)) {
 					s_scanned = Clock::now();
 					ScanNeighbours(ship);
 				}
 				g_readHudUntil = (Clock::now() + std::chrono::milliseconds(600)).time_since_epoch().count();
-				if (const auto bar = GetHudBar()) {
+				auto barReading = GetHudBar();
+				if (!barReading && g_selectedSystem.load()) {
+					barReading = HudUi::PromptBar{};
+				}
+				if (const auto bar = barReading) {
 					NoteFocus(*bar);
 					if (const auto target = ResolveJumpTarget(*bar, &why)) {
 						const auto plan = CachedJumpPlan(ship, *target);
@@ -1441,6 +1575,9 @@ namespace
 			} else {
 				why = helmWhy;
 			}
+		}
+		if (!panelHandled) {
+			ClosePanel(g_hudShare);
 		}
 		NotePromptState(wanted, why);
 		std::scoped_lock lock{ g_hudShare };
@@ -1483,6 +1620,7 @@ namespace
 	void PromptUiFrame()
 	{
 		if (g_hudResetRequested.exchange(false)) {
+			Panel::Forget();
 			Prompt::Forget();  // the HUD it lived in is closing or new: nothing is touched in it, the leftover is swept later
 			HudUi::Detach();
 		}
@@ -1521,6 +1659,12 @@ namespace
 		state.barX = bar.x;
 		state.barY = bar.y;
 		Prompt::Update(state);
+		Panel::State panel;
+		{
+			std::scoped_lock lock{ g_hudShare };
+			panel = g_panelState;
+		}
+		Panel::Update(panel);
 	}
 
 	void StartPromptTicker()

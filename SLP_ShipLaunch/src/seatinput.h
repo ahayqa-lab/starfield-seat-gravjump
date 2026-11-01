@@ -13,4 +13,8 @@ namespace SeatInput
 
 	// The key (or pad button) letter to show on the prompt, e.g. "Y".
 	std::string KeyLabel();
+
+	// The list picker: mouse wheel (and the mouse side buttons) while a list is open. Only counted while Listen(true); the game still sees the events.
+	void Listen(bool a_on);
+	int  TakeSelectionDelta();  // net steps since the last call: wheel up / side button 1 = -1 (previous), wheel down / side button 2 = +1 (next)
 }
