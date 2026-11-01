@@ -1472,226 +1472,6 @@ namespace
 		return true;
 	}
 
-	// --- The projection beam's source ---
-	// A fixed point in the ship, chosen once per sit-down from the resting view: Distance in front of the head along the look direction, tilted Down
-	// degrees below it and Side degrees to the right of it. It is stored in the ship's frame, so it stays put in the cockpit as the head turns, and it needs
-	// nothing from the ship's 3D tree (every cockpit is different). [Projector] in the ini.
-	struct ProjectorConfig
-	{
-		float distance{ 0.5f };
-		float down{ 30.0f };
-		float side{ 20.0f };
-		bool  marker{ true };
-	};
-
-	ProjectorConfig LoadProjectorConfig()
-	{
-		ProjectorConfig config;
-		std::ifstream   in(R"(Data\SFSE\Plugins\SLP_ShipLaunch.ini)");
-		bool            inSection = false;
-		for (std::string line; std::getline(in, line);) {
-			line = line.substr(0, line.find(';'));
-			while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
-				line.pop_back();
-			}
-			if (line.empty()) {
-				continue;
-			}
-			if (line[0] == '[') {
-				inSection = line.starts_with("[Projector]");
-				continue;
-			}
-			const auto eq = line.find('=');
-			if (!inSection || eq == std::string::npos) {
-				continue;
-			}
-			const auto key = line.substr(0, eq);
-			const auto value = line.substr(eq + 1);
-			try {
-				if (key == "Distance") {
-					config.distance = std::stof(value);
-				} else if (key == "DownDegrees") {
-					config.down = std::stof(value);
-				} else if (key == "SideDegrees") {
-					config.side = std::stof(value);
-				} else if (key == "ShowMarker") {
-					config.marker = std::stoi(value) != 0;
-				}
-			} catch (const std::exception&) {}
-		}
-		return config;
-	}
-
-	struct Anchor
-	{
-		bool         set{ false };
-		RE::NiPoint3 local{};  // in the ship's frame
-	};
-	Anchor g_anchor;  // protected by g_hudShare
-
-	RE::NiAVObject* GetShipRoot(RE::TESObjectREFR* a_ship)
-	{
-		auto data = a_ship->loadedData.LockRead();
-		return *data ? (*data)->data3D.get() : nullptr;
-	}
-
-	// The frame the anchor is stored in: the camera's parent node (the cockpit / seat the free look is applied on top of). The ship's own root node is
-	// not rigidly tied to the cockpit camera (the anchor drifted with the ship's heading when it was stored there). The ship's root is the fallback.
-	RE::NiAVObject* GetAnchorFrame(RE::TESObjectREFR* a_ship)
-	{
-		const auto camera = RE::PlayerCamera::GetSingleton();
-		if (camera && camera->cameraRoot && camera->cameraRoot->parent) {
-			return camera->cameraRoot->parent;
-		}
-		return GetShipRoot(a_ship);
-	}
-
-	void ComputeAnchor(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
-	{
-		static const auto config = LoadProjectorConfig();
-		const auto        camera = RE::PlayerCamera::GetSingleton();
-		const auto        shipRoot = GetAnchorFrame(a_ship);
-		if (!camera || !camera->cameraRoot || !shipRoot) {
-			return;
-		}
-		const auto& cam = camera->cameraRoot->world;
-		const auto  forward = cam.rotate * RE::NiPoint3{ 1, 0, 0 };
-		const auto  right = cam.rotate * RE::NiPoint3{ 0, 1, 0 };  // measured: the camera's Y axis points to the player's right
-		const auto  up = cam.rotate * RE::NiPoint3{ 0, 0, 1 };
-		const float down = config.down * 0.0174533f;
-		const float side = config.side * 0.0174533f;
-		const float cd = std::cos(down), sd = std::sin(down), cs = std::cos(side), ss = std::sin(side);
-		RE::NiPoint3 world{
-			cam.translate.x + config.distance * (cd * (cs * forward.x + ss * right.x) - sd * up.x),
-			cam.translate.y + config.distance * (cd * (cs * forward.y + ss * right.y) - sd * up.y),
-			cam.translate.z + config.distance * (cd * (cs * forward.z + ss * right.z) - sd * up.z)
-		};
-		const auto local = shipRoot->world.rotate.Transpose() * (world - shipRoot->world.translate);
-		const auto head = shipRoot->world.rotate.Transpose() * (cam.translate - shipRoot->world.translate);
-		const char* frameName = shipRoot->name.c_str();
-		REX::INFO("Projector anchor frame: {} ({})", frameName && *frameName ? frameName : "(unnamed)", camera->cameraRoot->parent ? "the camera's parent" : "the ship's root");
-		REX::INFO("Projector anchor set: head at ({:.3f} {:.3f} {:.3f}) in the ship's frame, anchor at ({:.3f} {:.3f} {:.3f}) ({} units from the head, {} deg down, {} deg to the right)",
-			head.x, head.y, head.z, local.x, local.y, local.z, config.distance, config.down, config.side);
-		std::scoped_lock lock{ a_lock };
-		g_anchor.set = true;
-		g_anchor.local = local;
-	}
-
-	// The scene camera. The library's Main::WorldRoot ID is 0 for this game version (a call through it ends in the "Address Library ID" error box), so the
-	// camera is found the way the cover mod does it: under the player camera's root node (in the node itself, or in the arrays it points to), by the
-	// camera's type signature (vtable). Found once, then re-checked cheaply each call.
-	RE::NiCamera* GetSceneCamera()
-	{
-		static const std::uintptr_t cameraVtable = REL::Relocation<std::uintptr_t>{ RE::VTABLE::NiCamera[0] }.address();
-		static std::uintptr_t       cached = 0;
-		const auto                  readable = [](std::uintptr_t p, std::size_t n) { return p > 0x10000 && (p & 7) == 0 && [&] { std::uint8_t probe = 0; return SafeRead(p, probe) && SafeRead(p + n - 1, probe); }(); };
-		const auto                  isCamera = [&](std::uintptr_t p) { return readable(p, 8) && *reinterpret_cast<const std::uintptr_t*>(p) == cameraVtable; };
-		if (cached && isCamera(cached)) {
-			return reinterpret_cast<RE::NiCamera*>(cached);
-		}
-		cached = 0;
-		const auto playerCamera = RE::PlayerCamera::GetSingleton();
-		const auto root = playerCamera ? reinterpret_cast<std::uintptr_t>(playerCamera->cameraRoot.get()) : 0;
-		if (!readable(root, 0x200)) {
-			return nullptr;
-		}
-		for (std::size_t off = 0; off < 0x200; off += 8) {
-			const auto q = *reinterpret_cast<const std::uintptr_t*>(root + off);
-			if (isCamera(q)) {
-				cached = q;
-				return reinterpret_cast<RE::NiCamera*>(q);
-			}
-			if (readable(q, 64)) {
-				for (std::size_t i = 0; i < 8; ++i) {
-					const auto e = *reinterpret_cast<const std::uintptr_t*>(q + 8 * i);
-					if (isCamera(e)) {
-						cached = e;
-						REX::INFO("Scene camera found under the player camera's root (+0x{:X}, element {})", off, i);
-						return reinterpret_cast<RE::NiCamera*>(e);
-					}
-				}
-			}
-		}
-		static bool s_said = false;
-		if (!s_said) {
-			s_said = true;
-			REX::WARN("Scene camera not found under the player camera's root");
-		}
-		return nullptr;
-	}
-
-	// UI thread: where the anchor is on the screen now (HUD stage coordinates, 1920 x 1080).
-	// The game's own NiCamera::WorldToScreen gave "behind the camera" for every point here (the camera object found under the camera root does not carry
-	// the live projection), so the projection is done here from the head camera's own position and direction (the same node the head angle is read from;
-	// X forward, Y left, Z up) and the field of view: the camera's frustum when it looks sane, else the ini's Fov.
-	bool AnchorOnScreen(const RE::NiPoint3& a_local, double& a_x, double& a_y)
-	{
-		const auto player = RE::PlayerCharacter::GetSingleton();
-		const auto ship = player ? player->GetSpaceship(true) : nullptr;
-		const auto playerCamera = RE::PlayerCamera::GetSingleton();
-		if (!ship || !playerCamera || !playerCamera->cameraRoot) {
-			return false;
-		}
-		const auto root = GetAnchorFrame(ship);
-		if (!root) {
-			return false;
-		}
-		static const float s_iniFov = [] {
-			float       fov = 90.0f;
-			std::ifstream in(R"(Data\SFSE\Plugins\SLP_ShipLaunch.ini)");
-			bool          inSection = false;
-			for (std::string line; std::getline(in, line);) {
-				line = line.substr(0, line.find(';'));
-				if (!line.empty() && line[0] == '[') {
-					inSection = line.starts_with("[Projector]");
-				} else if (inSection && line.starts_with("Fov=")) {
-					try {
-						fov = std::stof(line.substr(4));
-					} catch (const std::exception&) {}
-				}
-			}
-			return fov;
-		}();
-		float tanHalf = std::tan(s_iniFov * 0.5f * 0.0174533f);  // horizontal
-		if (const auto camera = GetSceneCamera()) {
-			const auto& f = camera->viewFrustum;
-			if (f.right > 0.5f && f.right < 3.0f) {
-				tanHalf = f.right;  // the frustum's half width at distance 1 (measured 1.2002, i.e. a 100 degree field of view)
-			}
-			static bool s_said = false;
-			if (!s_said) {
-				s_said = true;
-				REX::INFO("Scene camera frustum: left {:.4f} right {:.4f} top {:.4f} bottom {:.4f} near {:.4f} far {:.1f}; ini Fov {}", f.left, f.right, f.top, f.bottom, f.near, f.far, s_iniFov);
-			}
-		}
-		const auto& cam = playerCamera->cameraRoot->world;
-		const auto  p = root->world.rotate * a_local;
-		const RE::NiPoint3 d{ root->world.translate.x + p.x - cam.translate.x, root->world.translate.y + p.y - cam.translate.y, root->world.translate.z + p.z - cam.translate.z };
-		const auto         forward = cam.rotate * RE::NiPoint3{ 1, 0, 0 };
-		const auto         right = cam.rotate * RE::NiPoint3{ 0, 1, 0 };  // the camera's Y axis points to the player's right
-		const auto         up = cam.rotate * RE::NiPoint3{ 0, 0, 1 };
-		const float        f = d.x * forward.x + d.y * forward.y + d.z * forward.z;
-		const float        r = d.x * right.x + d.y * right.y + d.z * right.z;
-		const float        u = d.x * up.x + d.y * up.y + d.z * up.z;
-		if (f > 0.01f) {
-			const float ndcX = (r / f) / tanHalf;                        // right is positive
-			const float ndcY = (u / f) / (tanHalf * (1080.0f / 1920.0f));  // up is positive
-			if (ndcX > -1.6f && ndcX < 1.6f && ndcY > -1.6f && ndcY < 1.6f) {
-				a_x = (ndcX * 0.5 + 0.5) * 1920.0;
-				a_y = (0.5 - ndcY * 0.5) * 1080.0;
-				return true;
-			}
-		}
-		static int               s_lines = 0;
-		static Clock::time_point s_at{};
-		if (s_lines < 12 && Clock::now() - s_at > std::chrono::seconds(2)) {  // a short trace: why the beam is not drawn
-			++s_lines;
-			s_at = Clock::now();
-			REX::INFO("Projector anchor is off screen: forward {:.3f} right {:.3f} up {:.3f} (camera space, units)", f, r, u);
-		}
-		return false;
-	}
-
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
 	bool              g_panelOpen = false;  // game thread only
 	bool              g_headRestSet = false;
@@ -1708,8 +1488,6 @@ namespace
 		const auto now = Clock::now();
 		if (now - g_headLastAtHelm > std::chrono::seconds(2)) {
 			g_headRestSet = false;  // just sat down: the first reading is the normal view
-			std::scoped_lock lock{ a_lock };
-			g_anchor.set = false;
 		}
 		g_headLastAtHelm = now;
 		float yaw = 0.0f;
@@ -1727,7 +1505,6 @@ namespace
 				g_headRestSet = true;
 				g_headRest = yaw;
 				REX::INFO("Head: normal view at {:.0f} degrees", yaw);
-				ComputeAnchor(a_ship, a_lock);
 			} else {
 				g_selectedSystem = 0;
 				std::scoped_lock lock{ a_lock };
@@ -1969,18 +1746,6 @@ namespace
 			panel = g_panelState;
 		}
 		panel.hold = state.hold;
-		if (panel.open) {
-			Anchor anchor;
-			{
-				std::scoped_lock lock{ g_hudShare };
-				anchor = g_anchor;
-			}
-			if (anchor.set) {
-				panel.beam = AnchorOnScreen(anchor.local, panel.beamX, panel.beamY);
-				static const bool s_marker = LoadProjectorConfig().marker;
-				panel.marker = s_marker;
-			}
-		}
 		Panel::Update(panel);
 	}
 
