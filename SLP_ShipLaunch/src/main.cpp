@@ -1624,6 +1624,13 @@ namespace
 		const RE::NiPoint3 world{ root->world.translate.x + p.x, root->world.translate.y + p.y, root->world.translate.z + p.z };
 		const auto screen = camera->WorldToScreenNormalized(world);
 		if (screen.z <= 0.0f || screen.x < -0.6f || screen.x > 1.6f || screen.y < -0.6f || screen.y > 1.6f) {
+			static int s_lines = 0;
+			static Clock::time_point s_at{};
+			if (s_lines < 12 && Clock::now() - s_at > std::chrono::seconds(2)) {  // a short trace: why the beam is not drawn
+				++s_lines;
+				s_at = Clock::now();
+				REX::INFO("Projector anchor is off screen: x {:.2f} y {:.2f} depth {:.5f}", screen.x, screen.y, screen.z);
+			}
 			return false;
 		}
 		a_x = screen.x * 1920.0;
@@ -1916,7 +1923,8 @@ namespace
 			}
 			if (anchor.set) {
 				panel.beam = AnchorOnScreen(anchor.local, panel.beamX, panel.beamY);
-				panel.marker = LoadProjectorConfig().marker;
+				static const bool s_marker = LoadProjectorConfig().marker;
+				panel.marker = s_marker;
 			}
 		}
 		Panel::Update(panel);
