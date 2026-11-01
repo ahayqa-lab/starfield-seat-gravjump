@@ -23,3 +23,6 @@ bool IsKeyDown(int a_virtualKey);
 std::size_t FindStringsInProcess(const char* const* a_patterns, std::size_t a_count, std::uintptr_t* a_out, std::size_t* a_which, std::size_t a_max, std::size_t a_perPattern);
 // One pass over the memory for any of several 8-byte values: a_out[i] = where, a_value[i] = which value.
 std::size_t FindAnyQwordInProcess(const std::uint64_t* a_values, std::size_t a_count, std::uintptr_t* a_out, std::uint64_t* a_value, std::size_t a_max);
+
+// Like FindAnyQwordInProcess, but over the game's own module (its static data: global singletons live there).
+std::size_t FindAnyQwordInModule(const std::uint64_t* a_values, std::size_t a_count, std::uintptr_t* a_out, std::uint64_t* a_value, std::size_t a_max);

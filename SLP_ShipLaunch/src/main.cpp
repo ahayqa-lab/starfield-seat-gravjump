@@ -3201,6 +3201,60 @@ namespace
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
 			}).detach();
+		} else if (a_config.scenario == "sources") {
+			// The event source objects (global singletons in the game's static data) of the landing-related events, and who is listening to each while the map is open.
+			Report("sources: asking for the star map");
+			RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow);
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(9));
+				struct Source
+				{
+					const char* name;
+					std::size_t vtable;
+				};
+				static const Source sources[] = { { "SurfaceMapMenu_MarkerClicked", 0x4C99528 }, { "SurfaceMapMenu_TryPlaceCustomMarker", 0x4C99518 }, { "StarMapMenu_SelectedLandingSite", 0x4C931F0 },
+					{ "StarMapMenu_SelectedLandingSiteFailed", 0x4C93230 }, { "StarMapMenu_LandingInputInProgress", 0x4C93210 }, { "ShipHud_LandingMarkerMap", 0x4C712D0 },
+					{ "Spaceship_LandingEvent", 0x4D46910 } };
+				const auto    base = REL::Offset(0).address();
+				std::uint64_t values[std::size(sources)]{};
+				for (std::size_t i = 0; i < std::size(sources); ++i) {
+					values[i] = base + sources[i].vtable;
+				}
+				static std::uintptr_t hits[64];
+				static std::uint64_t  which[64];
+				const auto            n = FindAnyQwordInModule(values, std::size(sources), hits, which, 64);
+				Report(std::format("sources: {} object(s) with an event source vtable found in the game's static data", n));
+				for (std::size_t i = 0; i < n; ++i) {
+					std::size_t k = 0;
+					while (k < std::size(sources) && values[k] != which[i]) {
+						++k;
+					}
+					std::uint64_t q[6]{};
+					for (int j = 0; j < 6; ++j) {
+						SafeRead(hits[i] + 8 * j, q[j]);
+					}
+					Report(std::format("sources: {} at module + {:X}: qwords {:X} {:X} {:X} {:X} {:X}", sources[k].name, hits[i] - base, q[1], q[2], q[3], q[4], q[5]));
+					// the listeners: a BSTArray of sink pointers starting at +8 (data pointer, then two 32-bit counts)
+					const auto data = static_cast<std::uintptr_t>(q[1]);
+					const auto size = static_cast<std::uint32_t>(q[2] >> 32);
+					const auto cap = static_cast<std::uint32_t>(q[2]);
+					for (std::uint32_t s = 0; data > 0x10000 && s < 16 && s < std::max(size, cap); ++s) {
+						std::uint64_t sink = 0, vtable = 0, process = 0;
+						if (!SafeRead(data + 8ull * s, sink) || sink < 0x10000) {
+							continue;
+						}
+						SafeRead(static_cast<std::uintptr_t>(sink), vtable);
+						SafeRead(static_cast<std::uintptr_t>(vtable) + 8, process);
+						Report(std::format("sources:    listener {} at {:X}: vtable rva {:X}, ProcessEvent rva {:X}", s, sink, vtable >= base ? vtable - base : vtable, process >= base ? process - base : process));
+					}
+				}
+				OnGameThread<bool>([] {
+					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide);
+					return true;
+				});
+				std::this_thread::sleep_for(std::chrono::seconds(3));
+				Report("sources: done");
+			}).detach();
 		} else if (a_config.scenario == "sinks") {
 			// Which event listeners does the open star map implement? For each, the listener's address and its ProcessEvent function (vtable slot 1) are reported.
 			Report("sinks: asking for the star map");

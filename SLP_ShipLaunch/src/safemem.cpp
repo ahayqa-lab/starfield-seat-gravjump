@@ -214,3 +214,35 @@ std::size_t FindAnyQwordInProcess(const std::uint64_t* a_values, std::size_t a_c
 	});
 	return scan.found;
 }
+
+std::size_t FindAnyQwordInModule(const std::uint64_t* a_values, std::size_t a_count, std::uintptr_t* a_out, std::uint64_t* a_value, std::size_t a_max)
+{
+	QwordScan scan{};
+	scan.values = a_values;
+	scan.count = a_count;
+	scan.lo = ~0ull;
+	scan.hi = 0;
+	for (std::size_t v = 0; v < a_count; ++v) {
+		scan.lo = a_values[v] < scan.lo ? a_values[v] : scan.lo;
+		scan.hi = a_values[v] > scan.hi ? a_values[v] : scan.hi;
+	}
+	scan.out = a_out;
+	scan.value = a_value;
+	scan.max = a_max;
+	const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+	const auto end = base + nt->OptionalHeader.SizeOfImage;
+	std::uintptr_t           address = base;
+	MEMORY_BASIC_INFORMATION info{};
+	while (address < end && scan.found < scan.max && VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == sizeof(info)) {
+		const auto regionBase = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+		const auto regionEnd = regionBase + info.RegionSize;
+		const bool readable = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_READONLY));
+		if (readable) {
+			const auto begin = (regionBase + 7) & ~std::uintptr_t(7);
+			ScanAnyQword(reinterpret_cast<const std::uint64_t*>(begin), (regionEnd - begin) / 8, &scan);
+		}
+		address = regionEnd;
+	}
+	return scan.found;
+}
