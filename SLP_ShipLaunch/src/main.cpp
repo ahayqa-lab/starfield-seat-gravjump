@@ -1480,6 +1480,55 @@ std::atomic_int       g_devForceLook{ 0 };  // harness only: 1 = the left list i
 		return true;
 	}
 
+	// An angle difference brought into -180..180 degrees.
+	float WrapAngle(float a_degrees)
+	{
+		while (a_degrees > 180.0f) {
+			a_degrees -= 360.0f;
+		}
+		while (a_degrees < -180.0f) {
+			a_degrees += 360.0f;
+		}
+		return a_degrees;
+	}
+
+	// The lists belong to the free look of the pilot seat, which is its own camera state (index 8 in the game's list of camera states; the normal cockpit view is
+	// state 0). The head angle is measured against a different baseline in each state: about 91 degrees at rest in the normal view and about -5 in free look. The
+	// old way took the first reading after sitting down as the reference, whatever the state was, and compared later readings of another state with it: that is how
+	// a list got stuck open while the other one was out of reach (a 96 degree error). Now the lists exist only in the free look state, with its own reference.
+	constexpr int kFreeLookState = 8;
+
+	int CurrentCameraStateIndex()
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera || !camera->currentState) {
+			return -1;
+		}
+		for (int i = 0; i < 24; ++i) {
+			if (camera->cameraStates[i] == camera->currentState) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	// True in the free look camera; a_changed is set when the camera state is not the one of the previous call (the angle eases from the old pose to the new one for
+	// a moment after such a change, e.g. from 90 degrees on its way to the free look pose).
+	bool FreeLookViewActive(bool* a_changed)
+	{
+		const int  state = CurrentCameraStateIndex();
+		const bool free = state == kFreeLookState;
+		static int s_lastState = -2;
+		static int s_lines = 0;
+		*a_changed = state != s_lastState;
+		if (state != s_lastState && s_lines < 60) {
+			++s_lines;
+			REX::INFO("Head: camera state {} -> {}: the lists {}", s_lastState, state, free ? "work (free look)" : "stay closed (not the free look camera)");
+		}
+		s_lastState = state;
+		return free;
+	}
+
 	// --- Quests with a place to go to (read-only survey, to the log) ---
 	// The game keeps a table of the star map targets of the quests that have one (std::map<quest id, std::set<place id>>, the same table the "Mission" jump reads
 	// for the active quest). This walks all of it once: which quests, their flags, their places and the system each place is in.
@@ -3104,8 +3153,8 @@ std::atomic_int       g_devForceLook{ 0 };  // harness only: 1 = the left list i
 
 	Panel::State      g_panelState;         // protected by g_hudShare; the UI thread draws it
 	bool              g_panelOpen = false;  // game thread only
-	bool              g_headRestSet = false;
-	float             g_headRest = 0.0f;    // the yaw of the normal view, taken when the player sits down
+	constexpr float   kHeadRestDefault = -5.5f;  // the camera's yaw with the head straight ahead in free look: -5 and -6 in the sessions measured
+	float             g_headRest = kHeadRestDefault;  // ... nudged slowly toward where the head really rests (never more than 12 degrees away)
 	Clock::time_point g_headLastAtHelm{};
 	std::uint32_t     g_panelSelected = 0;
 	Panel::State      g_panelStateRight;    // protected by g_hudShare; the UI thread draws it
@@ -3222,44 +3271,48 @@ std::atomic_int       g_devForceLook{ 0 };  // harness only: 1 = the left list i
 		REX::INFO("Landing: request made");
 	}
 
+	void ClosePanel(std::mutex& a_lock);  // defined below
+
 	// Game thread, at the helm: opens the list when the head is turned left, moves its selection with the wheel, publishes what to draw.
 	void UpdatePanel(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
 	{
 		const auto now = Clock::now();
-		if (now - g_headLastAtHelm > std::chrono::seconds(2)) {
-			g_headRestSet = false;  // just sat down: the first reading is the normal view
-		}
 		g_headLastAtHelm = now;
-		float yaw = 0.0f;
-		if (!GetHeadYaw(a_ship, yaw)) {
+		// Strict: the lists exist only in the free look camera, never right after the camera was swapped, and the reference angle is a constant (the old way took
+		// the first reading after sitting down as the reference, which went wrong whenever that reading was taken in another camera state or mid-turn).
+		static float             s_previousYaw = 1000.0f;
+		static Clock::time_point s_blockedUntil{};
+		float                    yaw = 0.0f;
+		bool                     stateChanged = false;
+		const bool               freeLook = FreeLookViewActive(&stateChanged);
+		if (stateChanged) {
+			s_previousYaw = 1000.0f;
+			s_blockedUntil = now + std::chrono::milliseconds(1200);
+		}
+		if ((!freeLook && g_devForceLook.load() != 1) || !GetHeadYaw(a_ship, yaw)) {
+			s_previousYaw = 1000.0f;
+			s_blockedUntil = now + std::chrono::milliseconds(700);  // and a short moment after free look is back
+			ClosePanel(a_lock);
+			return;
+		}
+		if (s_previousYaw < 999.0f && std::fabs(WrapAngle(yaw - s_previousYaw)) > 70.0f) {  // no head turns that fast in one step: the camera was swapped
+			s_blockedUntil = now + std::chrono::milliseconds(700);
+			REX::INFO("Head: the angle jumped from {:.0f} to {:.0f} degrees in one step: the lists stay closed for a moment", s_previousYaw, yaw);
+		}
+		s_previousYaw = yaw;
+		if (now < s_blockedUntil) {
+			ClosePanel(a_lock);
 			return;
 		}
 		static float             s_settleYaw = 1000.0f;
 		static Clock::time_point s_settleSince{};
-		if (!g_headRestSet) {
-			if (std::fabs(yaw - s_settleYaw) > 3.0f) {  // still moving (arrival, sitting down): wait until it holds still
-				s_settleYaw = yaw;
-				s_settleSince = now;
-			}
-			if (now - s_settleSince > std::chrono::milliseconds(1500)) {
-				g_headRestSet = true;
-				g_headRest = yaw;
-				REX::INFO("Head: normal view at {:.0f} degrees", yaw);
-			} else {
-				g_selectedSystem = 0;
-				std::scoped_lock lock{ a_lock };
-				g_panelState = {};
-				g_panelStateRight = {};
-				g_questState = {};
-				return;
-			}
+		if (std::fabs(WrapAngle(yaw - s_settleYaw)) > 2.0f) {
+			s_settleYaw = yaw;
+			s_settleSince = now;
+		} else if (now - s_settleSince > std::chrono::milliseconds(1500) && std::fabs(WrapAngle(yaw - g_headRest)) < 6.0f) {  // the head rests: the reference follows slowly
+			g_headRest = std::clamp(g_headRest + WrapAngle(yaw - g_headRest) * 0.05f, kHeadRestDefault - 12.0f, kHeadRestDefault + 12.0f);
 		}
-		float left = yaw - g_headRest;  // measured in play: the yaw grows as the head turns to the player's left
-		if (left > 180.0f) {
-			left -= 360.0f;
-		} else if (left < -180.0f) {
-			left += 360.0f;
-		}
+		float left = WrapAngle(yaw - g_headRest);  // measured in play: the yaw grows as the head turns to the player's left
 		if (g_devForceLook.load() == 1) {
 			left = 90.0f;
 		}
