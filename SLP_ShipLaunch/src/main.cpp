@@ -107,6 +107,7 @@ namespace
 	std::atomic_bool      g_starMapOpen = false;
 	std::atomic_bool      g_courseCheckPending = false;  // a jump has arrived: the plotted course is checked against where the ship is
 	bool                  g_rightOpen = false;  // the right-hand (landing) list is open: game thread only
+std::atomic_int       g_devForceLook{ 0 };  // harness only: 1 = the left list is open with the quest window on the first system that has quests
 	std::atomic_bool      g_seatJump = false;  // a jump started with the seat key is under way (it may go to a mission, or stop short of the course's end)
 	std::mutex            g_courseLock;
 	std::vector<RouteLeg> g_rememberedCourse;  // guarded by g_courseLock
@@ -3108,10 +3109,83 @@ namespace
 	Clock::time_point g_headLastAtHelm{};
 	std::uint32_t     g_panelSelected = 0;
 	Panel::State      g_panelStateRight;    // protected by g_hudShare; the UI thread draws it
+	Panel::QuestState g_questState;         // protected by g_hudShare; the UI thread draws it
 	int               g_rightSelected = 0;
 	constexpr float   kLightYearsPerParsec = 3.2616f;
 	constexpr float   kOpenDegrees = 25.0f;   // the head is turned this far left: the list opens
 	constexpr float   kCloseDegrees = 15.0f;  // ... and closes again below this
+
+	// --- Quests on the systems list ---
+	// Which started quests point to which system (from ReadQuestsDirect + GetQuestTargets), for the diamond after a system's name and the quest window.
+	struct QuestHere
+	{
+		std::string name;       // upper case
+		std::string objective;  // upper case
+		bool        tracked{ false };
+	};
+	std::map<std::uint32_t, std::vector<QuestHere>> g_questsBySystem;  // star id -> its quests, the tracked one first; game thread only
+	std::string                                     g_questSignature;
+	Clock::time_point                               g_questsComputedAt{};
+
+	// The objective of a quest that goes with one of its targets: the first whose text names the place or the system, else the first not used yet, else the first.
+	std::string ObjectiveFor(const QuestInfo& a_quest, const QuestTarget& a_target, std::vector<bool>& a_used)
+	{
+		const auto place = a_target.place ? Upper(DestinationName(a_target.place)) : std::string{};
+		const auto system = Upper(DestinationName(a_target.system));
+		for (std::size_t i = 0; i < a_quest.objectives.size(); ++i) {
+			const auto text = Upper(a_quest.objectives[i].text);
+			if (!a_used[i] && ((place.size() > 1 && text.find(place) != std::string::npos) || (system.size() > 1 && text.find(system) != std::string::npos))) {
+				a_used[i] = true;
+				return a_quest.objectives[i].text;
+			}
+		}
+		for (std::size_t i = 0; i < a_quest.objectives.size(); ++i) {
+			if (!a_used[i]) {
+				a_used[i] = true;
+				return a_quest.objectives[i].text;
+			}
+		}
+		return a_quest.objectives.empty() ? std::string{} : a_quest.objectives.front().text;
+	}
+
+	// Game thread, cheap (the journal is read in well under a millisecond): the targets are worked out again only when a quest or objective changed, and at most
+	// once a minute otherwise.
+	void RefreshQuests()
+	{
+		const auto  quests = ReadQuestsDirect();
+		std::string signature;
+		for (const auto& q : quests) {
+			signature += std::format("{:08X}:{}:{};", q.formId, q.objectives.size(), q.objectives.empty() ? std::string{} : q.objectives.front().text);
+		}
+		const auto now = Clock::now();
+		if (signature == g_questSignature && now - g_questsComputedAt < std::chrono::seconds(60)) {
+			return;
+		}
+		g_questSignature = signature;
+		g_questsComputedAt = now;
+		std::map<std::uint32_t, std::vector<QuestHere>> result;
+		for (const auto& q : quests) {
+			if (!q.formId) {
+				continue;  // the "Activities" entry
+			}
+			bool       tracked = false;
+			const auto targets = GetQuestTargets(q.formId, &tracked);
+			std::vector<bool> used(q.objectives.size(), false);
+			for (const auto& t : targets) {
+				auto& list = result[t.system];
+				const auto name = Upper(q.name);
+				if (std::any_of(list.begin(), list.end(), [&](const QuestHere& h) { return h.name == name; })) {
+					continue;  // one entry per quest and system
+				}
+				list.push_back({ name, Upper(ObjectiveFor(q, t, used)), tracked });
+			}
+		}
+		for (auto& [system, list] : result) {
+			std::stable_sort(list.begin(), list.end(), [](const QuestHere& a, const QuestHere& b) { return a.tracked && !b.tracked; });
+		}
+		REX::INFO("Quests: {} started quest(s), {} system(s) with quest targets", quests.size(), result.size());
+		g_questsBySystem = std::move(result);
+	}
 
 	// Game thread: the held key while the landing list is open. Asks the game to land the ship at the selected site, the way the star map's travel does.
 	void LandOnSelectedSite()
@@ -3176,6 +3250,7 @@ namespace
 				std::scoped_lock lock{ a_lock };
 				g_panelState = {};
 				g_panelStateRight = {};
+				g_questState = {};
 				return;
 			}
 		}
@@ -3184,6 +3259,9 @@ namespace
 			left -= 360.0f;
 		} else if (left < -180.0f) {
 			left += 360.0f;
+		}
+		if (g_devForceLook.load() == 1) {
+			left = 90.0f;
 		}
 		if (!g_panelOpen && left > kOpenDegrees) {
 			g_panelOpen = true;
@@ -3220,8 +3298,13 @@ namespace
 			}
 		}
 		SeatInput::Listen(g_panelOpen || g_rightOpen);
-		Panel::State state;
+		if (!g_panelOpen) {
+			SeatInput::CloseQuestWindow();  // a press of the key while the list is closed must not open the window with the next list
+		}
+		Panel::State      state;
+		Panel::QuestState quests;
 		if (g_panelOpen) {
+			RefreshQuests();
 			std::vector<Neighbour> list;
 			{
 				std::scoped_lock lock{ g_nearbyLock };
@@ -3239,6 +3322,14 @@ namespace
 			}
 			index += SeatInput::TakeSelectionDelta();
 			index = std::clamp(index, 0, std::max(0, static_cast<int>(list.size()) - 1));
+			if (g_devForceLook.load() == 1) {
+				for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+					if (g_questsBySystem.contains(list[i].system)) {
+						index = i;
+						break;
+					}
+				}
+			}
 			g_panelSelected = list.empty() ? 0 : list[index].system;
 			// the plotted course: a jump to one of its stops keeps it, a jump anywhere else clears it (see CheckCourseAfterArrival)
 			const auto course = GetRememberedCourse();
@@ -3251,9 +3342,26 @@ namespace
 					}
 				}
 				state.rows.push_back({ Upper(DestinationName(n.system)), n.distance * kLightYearsPerParsec, n.result == 0 ? 0 : 1, mark });
+				if (const auto here = g_questsBySystem.find(n.system); here != g_questsBySystem.end() && !here->second.empty()) {
+					state.rows.back().quest = here->second.front().tracked ? 2 : 1;
+				}
 			}
 			state.open = !list.empty();
 			state.selected = index;
+			if (!list.empty()) {  // the quest window: the quests that point to the highlighted system
+				const auto here = g_questsBySystem.find(list[index].system);
+				if (here != g_questsBySystem.end() && !here->second.empty()) {
+					state.questKey = SeatInput::QuestKeyLabel();
+					if (SeatInput::QuestWindowOpen() || g_devForceLook.load() == 1) {
+						quests.open = true;
+						quests.title = Upper(DestinationName(list[index].system)) + " QUESTS";
+						for (std::size_t q = 0; q < here->second.size() && q < 3; ++q) {
+							quests.quests.push_back({ here->second[q].name, here->second[q].objective, here->second[q].tracked });
+						}
+						quests.more = static_cast<int>(here->second.size()) - static_cast<int>(quests.quests.size());
+					}
+				}
+			}
 			state.note = list.empty() ? "" : list[index].result == 0 ? "HOLD " + SeatInput::KeyLabel() + " TO JUMP" : "NOT ENOUGH FUEL";
 			state.key = SeatInput::KeyLabel();
 		}
@@ -3294,6 +3402,7 @@ namespace
 		std::scoped_lock lock{ a_lock };
 		g_panelState = std::move(state);
 		g_panelStateRight = std::move(right);
+		g_questState = std::move(quests);
 	}
 
 	// Not at the helm (or a jump runs): the list is closed.
@@ -3304,9 +3413,11 @@ namespace
 			g_rightOpen = false;
 			g_selectedSystem = 0;
 			SeatInput::Listen(false);
+			SeatInput::CloseQuestWindow();
 			std::scoped_lock lock{ a_lock };
 			g_panelState = {};
 			g_panelStateRight = {};
+			g_questState = {};
 		}
 	}
 
@@ -3503,6 +3614,12 @@ namespace
 		}
 		panelRight.hold = state.hold;
 		Panel::Update(Panel::Side::Right, panelRight);
+		Panel::QuestState questWindow;
+		{
+			std::scoped_lock lock{ g_hudShare };
+			questWindow = g_questState;
+		}
+		Panel::UpdateQuests(questWindow);
 	}
 
 	void StartPromptTicker()
@@ -4433,6 +4550,15 @@ namespace
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
 			}).detach();
+		} else if (a_config.scenario == "questui") {
+			// Visual check of the quest icons and window: the left list is forced open on the first system with quests (the screenshot is taken by the caller).
+			std::thread([] {
+				g_devForceLook = 1;
+				std::this_thread::sleep_for(std::chrono::seconds(6));
+				Report("questui: ready");
+				std::this_thread::sleep_for(std::chrono::seconds(8));
+				g_devForceLook = 0;
+			}).detach();
 		} else if (a_config.scenario == "playermap") {
 			// RE: 156D420 walks a hash map at +0x910/+0x918 of the object in the global at RVA 5F43230 (is that the player?): entries of 0x18 bytes, an objective each.
 			std::thread([] {
@@ -4449,6 +4575,13 @@ namespace
 					REX::INFO("Player map: entries {:X}, {} slot(s)", entries, count);
 					const auto quests = ReadQuestsDirect();
 					int        shown = 0;
+					for (const auto& q : quests) {  // the journal's objectives of each quest with their order numbers, to match them with the objective objects below
+						std::string list;
+						for (const auto& o : q.objectives) {
+							list += std::format(" {}={}({});", o.order, o.text.substr(0, 40), o.order);
+						}
+						REX::INFO("Player map: journal quest {:08X} '{}' objectives:{}", q.formId, q.name, list);
+					}
 					for (std::uint64_t i = 0; i < count && i < 4096; ++i) {
 						const auto    entry = static_cast<std::uintptr_t>(entries + i * 0x18);
 						std::int32_t  tag = 0;
@@ -4470,8 +4603,8 @@ namespace
 							}
 						}
 						REX::INFO("Player map: slot {} objective {:X} flags {:08X} (bit 11 = {}), {} target list(s);{}", i, key, flags, (flags >> 11) & 1, lists, owners);
-						if (shown++ < 2) {
-							DumpAround(static_cast<std::uintptr_t>(key), 0, 0x180, "objective");
+						if (!owners.empty() && shown++ < 20) {
+							DumpAround(static_cast<std::uintptr_t>(key), 0, 0x130, std::format("objective of slot {}", i).c_str());
 						}
 					}
 					return true;

@@ -21,6 +21,8 @@ namespace SeatInput
 		std::atomic<float> g_progress{ 0.0f };
 		std::atomic_bool   g_listen{ false };
 		std::atomic_int    g_selectionDelta{ 0 };
+		std::atomic_bool   g_questOpen{ false };
+		std::string        g_questKeyLabel;  // set once at start, then read only
 
 		LRESULT CALLBACK MouseHook(int a_code, WPARAM a_wParam, LPARAM a_lParam)
 		{
@@ -59,6 +61,7 @@ namespace SeatInput
 			int   key{ 'Y' };       // keyboard virtual key (letters and digits are their ASCII code); 0 = off
 			WORD  pad{ 0x8000 };    // XInput button mask (A 1000, B 2000, X 4000, Y 8000); 0 = off
 			float holdSeconds{ 1.0f };
+			int   questKey{ 'B' };  // opens the quest window beside the systems list; 0 = off
 		};
 
 		struct Pad
@@ -103,6 +106,8 @@ namespace SeatInput
 					} else if (name == "gamepadbutton") {
 						const auto button = Lower(value);
 						config.pad = button == "a" ? 0x1000 : button == "b" ? 0x2000 : button == "x" ? 0x4000 : button == "y" ? 0x8000 : 0;
+					} else if (name == "questkey") {
+						config.questKey = value.empty() || value == "0" ? 0 : std::toupper(static_cast<unsigned char>(value[0]));
 					} else if (name == "holdseconds") {
 						config.holdSeconds = std::max(0.2f, std::stof(value));
 					}
@@ -142,6 +147,21 @@ namespace SeatInput
 		return g_selectionDelta.exchange(0);
 	}
 
+	bool QuestWindowOpen()
+	{
+		return g_questOpen.load();
+	}
+
+	void CloseQuestWindow()
+	{
+		g_questOpen = false;
+	}
+
+	std::string QuestKeyLabel()
+	{
+		return g_questKeyLabel;
+	}
+
 	float HoldProgress()
 	{
 		return g_progress.load();
@@ -156,6 +176,20 @@ namespace SeatInput
 	{
 		const auto config = Load();
 		StartMouseHook();
+		if (config.questKey) {
+			g_questKeyLabel = std::string(1, static_cast<char>(config.questKey));
+			std::thread([key = config.questKey] {
+				bool wasDown = false;
+				while (true) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(25));
+					const bool down = GameHasFocus() && (GetAsyncKeyState(key) & 0x8000);
+					if (down && !wasDown) {
+						g_questOpen = !g_questOpen.load();
+					}
+					wasDown = down;
+				}
+			}).detach();
+		}
 		if (config.key) {
 			g_keyLabel = std::string(1, static_cast<char>(config.key));
 		} else if (config.pad) {

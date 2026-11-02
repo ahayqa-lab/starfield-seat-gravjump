@@ -15,6 +15,11 @@ namespace SeatInput
 	std::string KeyLabel();
 
 	// The list picker: mouse wheel (and the mouse side buttons) while a list is open. Only counted while Listen(true); the game still sees the events.
+	// The quest window key (ini QuestKey, default B, 0 = off): each press flips the quest window open / closed. The caller closes it when the list closes.
+	bool        QuestWindowOpen();
+	void        CloseQuestWindow();
+	std::string QuestKeyLabel();  // empty when the key is off
+
 	void Listen(bool a_on);
 	int  TakeSelectionDelta();  // net steps since the last call: wheel up / side button 1 = -1 (previous), wheel down / side button 2 = +1 (next)
 }

@@ -198,11 +198,11 @@ namespace Panel
 
 		bool Same(const State& a, const State& b)
 		{
-			if (a.open != b.open || a.title != b.title || a.header != b.header || a.selected != b.selected || a.note != b.note || std::fabs(a.hold - b.hold) > 0.01f || a.rows.size() != b.rows.size()) {
+			if (a.open != b.open || a.title != b.title || a.header != b.header || a.selected != b.selected || a.note != b.note || a.questKey != b.questKey || std::fabs(a.hold - b.hold) > 0.01f || a.rows.size() != b.rows.size()) {
 				return false;
 			}
 			for (std::size_t i = 0; i < a.rows.size(); ++i) {
-				if (a.rows[i].name != b.rows[i].name || a.rows[i].detail != b.rows[i].detail || a.rows[i].status != b.rows[i].status || a.rows[i].course != b.rows[i].course || std::fabs(a.rows[i].distance - b.rows[i].distance) > 0.05f) {
+				if (a.rows[i].name != b.rows[i].name || a.rows[i].detail != b.rows[i].detail || a.rows[i].status != b.rows[i].status || a.rows[i].course != b.rows[i].course || a.rows[i].quest != b.rows[i].quest || std::fabs(a.rows[i].distance - b.rows[i].distance) > 0.05f) {
 					return false;
 				}
 			}
@@ -265,6 +265,19 @@ namespace Panel
 					}
 				}
 				ListLayer().Text(row.name, 22, y + 9, 9, ink, 0, (i == a_state.selected ? 1.0 : 0.75) * f);
+				if (row.quest > 0) {  // a started quest points here: a small diamond after the name (filled for the tracked quest), with the key that opens the quest window
+					const double      ix = 22 + HudUi::TextWidth(row.name, 9) + 14.0;
+					const double      iy = y + 9.0;
+					const HudUi::Poly diamond = { { ix, iy - 5.5 }, { ix + 4.5, iy }, { ix, iy + 5.5 }, { ix - 4.5, iy } };
+					if (row.quest == 2) {
+						ListLayer().FillPolygon(kOrange, 0.95 * f, diamond);
+					} else {
+						ListLayer().StrokePolygon(1.4, kOrange, 0.9 * f, diamond, true);
+					}
+					if (i == a_state.selected && !a_state.questKey.empty()) {
+						ListLayer().Text(a_state.questKey, ix + 12, iy, 7, kOrange, 0, 0.8 * f);
+					}
+				}
 				ListLayer().Text(row.detail.empty() ? std::format("{:.1f} LY", row.distance) : row.detail, kWidth - 18, y + 9, 8, ink, 2, 0.8 * f);
 			}
 			if (first > 0) {
@@ -291,8 +304,140 @@ namespace Panel
 		}
 	}
 
+	namespace
+	{
+		constexpr double kQuestWidth = 470.0;
+		HudUi::Layer*    g_questLayer = new HudUi::Layer;  // never destroyed at exit (see prompt.cpp)
+		QuestState       g_questDrawn;
+		bool             g_questVisible = false;
+
+		// word wrap to a width in stage units (at most a_maxLines lines; the last one ends with "..." when the text goes on)
+		std::vector<std::string> Wrap(const std::string& a_text, double a_size, double a_width, int a_maxLines)
+		{
+			std::vector<std::string> lines;
+			std::string              line;
+			std::size_t              pos = 0;
+			while (pos < a_text.size()) {
+				const auto  end = a_text.find(' ', pos);
+				std::string word = a_text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+				pos = end == std::string::npos ? a_text.size() : end + 1;
+				if (word.empty()) {
+					continue;
+				}
+				const std::string candidate = line.empty() ? word : line + " " + word;
+				if (!line.empty() && HudUi::TextWidth(candidate, a_size) > a_width) {
+					lines.push_back(line);
+					line = word;
+				} else {
+					line = candidate;
+				}
+			}
+			if (!line.empty()) {
+				lines.push_back(line);
+			}
+			if (static_cast<int>(lines.size()) > a_maxLines) {
+				lines.resize(a_maxLines);
+				while (lines.back().size() > 3 && HudUi::TextWidth(lines.back() + "...", a_size) > a_width) {
+					lines.back().pop_back();
+				}
+				lines.back() += "...";
+			}
+			return lines;
+		}
+
+		double QuestHeight(const QuestState& a_state)
+		{
+			double h = 44.0;
+			for (const auto& q : a_state.quests) {
+				h += 28.0 + 16.0 * static_cast<double>(std::max<std::size_t>(1, Wrap(q.objective, 7.5, kQuestWidth - 52.0, 2).size())) + 8.0;
+			}
+			return h + (a_state.more > 0 ? 22.0 : 0.0) + 4.0;
+		}
+
+		void DrawQuests(const QuestState& a_state)
+		{
+			auto&        layer = *g_questLayer;
+			const double height = QuestHeight(a_state);
+			layer.Clear();
+			layer.FillRect(0x000000, 0.45, 0, 0, kQuestWidth, height);
+			layer.OutlineRect(7.0, kOrange, 0.09, -5, -5, kQuestWidth + 10, height + 10);
+			layer.OutlineRect(3.5, kOrange, 0.14, -2.5, -2.5, kQuestWidth + 5, height + 5);
+			layer.OutlineRect(1.5, kOrange, 0.9, 0, 0, kQuestWidth, height);
+			layer.Text(a_state.title, 16, 20, 11, kOrange, 0, 1.0);
+			double y = 44.0;
+			for (const auto& q : a_state.quests) {
+				const HudUi::Poly diamond = { { 22.0, y + 3.5 }, { 26.5, y + 9.0 }, { 22.0, y + 14.5 }, { 17.5, y + 9.0 } };
+				if (q.tracked) {
+					layer.FillPolygon(kOrange, 0.95, diamond);
+				} else {
+					layer.StrokePolygon(1.4, kOrange, 0.9, diamond, true);
+				}
+				layer.Text(q.name, 36, y + 9.0, 9, kOrange, 0, 1.0);
+				if (q.tracked) {
+					layer.Text("TRACKED", kQuestWidth - 16, y + 9.0, 7, kOrange, 2, 0.7);
+				}
+				double ly = y + 28.0;
+				const auto lines = Wrap(q.objective, 7.5, kQuestWidth - 52.0, 2);
+				for (const auto& text : lines) {
+					layer.Text(text, 36, ly, 7.5, kOrange, 0, 0.8);
+					ly += 16.0;
+				}
+				y += 28.0 + 16.0 * static_cast<double>(std::max<std::size_t>(1, lines.size())) + 8.0;
+			}
+			if (a_state.more > 0) {
+				layer.Text(std::format("+{} MORE", a_state.more), 36, y + 8.0, 8, kOrange, 0, 0.8);
+			}
+		}
+
+		bool SameQuests(const QuestState& a, const QuestState& b)
+		{
+			if (a.open != b.open || a.title != b.title || a.more != b.more || a.quests.size() != b.quests.size()) {
+				return false;
+			}
+			for (std::size_t i = 0; i < a.quests.size(); ++i) {
+				if (a.quests[i].name != b.quests[i].name || a.quests[i].objective != b.quests[i].objective || a.quests[i].tracked != b.quests[i].tracked) {
+					return false;
+				}
+			}
+			return true;
+		}
+	}
+
+	void UpdateQuests(const QuestState& a_state)
+	{
+		struct FrameEnd
+		{
+			~FrameEnd() { HudUi::EndFrame(); }
+		} frameEnd;
+
+		auto& layer = *g_questLayer;
+		if (!a_state.open || a_state.quests.empty() || !HudUi::Attach()) {
+			if (g_questVisible && HudUi::Attached() && layer.Valid()) {
+				layer.SetVisible(false);
+			}
+			g_questVisible = false;
+			return;
+		}
+		if (!layer.Valid() && !layer.Create("SLP_UI_Quests")) {
+			return;
+		}
+		if (!g_questVisible || !SameQuests(a_state, g_questDrawn)) {
+			InitViews();
+			layer.SetPosition(g_views[0].x + kWidth + 12.0, g_views[0].y);
+			DrawQuests(a_state);
+			g_questDrawn = a_state;
+		}
+		if (!g_questVisible) {
+			layer.SetVisible(true);
+			g_questVisible = true;
+		}
+	}
+
 	void Forget()
 	{
+		g_questLayer->Forget();
+		g_questVisible = false;
+		g_questDrawn = {};
 		for (auto& v : g_views) {
 			v.listLayer->Forget();
 			v.triLayer->Forget();
