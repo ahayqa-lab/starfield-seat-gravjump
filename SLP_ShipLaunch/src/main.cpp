@@ -1240,15 +1240,16 @@ namespace
 		return plan;
 	}
 
+	void LandOnSelectedSite();  // defined with the landing list below
+
 	// Game thread.
 	void TrySeatJump()
 	{
 		if (!IsGameplayReady() || IsBlockingMenuOpen()) {
 			return;
 		}
-		if (g_rightOpen) {  // looking to the right is for landing: the jump key must not start a grav jump (landing itself is not built yet)
-			REX::INFO("Seat key held while the landing list is open: landing is not available yet");
-			HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
+		if (g_rightOpen) {  // looking to the right is for landing: the jump key lands on the selected site, it never starts a grav jump
+			LandOnSelectedSite();
 			return;
 		}
 		const char* why = "";
@@ -1867,8 +1868,8 @@ namespace
 	void TraceLanding(int a_set)
 	{
 		static const std::uint64_t sets[2][4] = {
-			{ 0x16BBDE0, 0x1A28CD0, 0x16BA600, 0x16D3C20 },  // the map's travel action, player fast travel, destination planner, travel executor
-			{ 0x1F1C750, 0x1FC9D40, 0x168A6A0, 0x17DEC70 }   // EnableWithLanding, SetForcedLandingMarker, cursor -> place, far travel request
+			{ 0x16BBDE0, 0x17DEC70, 0x78B030, 0x1A67830 },  // the map's travel action, far travel request, planet site resolver, player pending-travel store (2026-11-03: these ran for a landing from orbit)
+			{ 0x17DEC00, 0x1A5F240, 0x1A28CD0, 0x16D3C20 }   // what 17DEC70 calls on the ship, player pending-travel release, player fast travel, travel executor
 		};
 		std::uintptr_t addresses[4];
 		for (int i = 0; i < 4; ++i) {
@@ -2244,6 +2245,26 @@ namespace
 		__try {
 			const auto player = RE::PlayerCharacter::GetSingleton();
 			reinterpret_cast<void (*)(void*, std::uint32_t, std::uint8_t, std::uint8_t, std::uint8_t)>(REL::Offset(0x1A28CD0).address())(player, a_destinationId, a_flag3, a_flag4, a_flag5);
+			return true;
+		} __except (1) {
+			return false;
+		}
+	}
+
+	// The star map's landing call (RVA 17DEC70): what a click on a site plus "travel" runs from orbit. Recorded from the real call on 2026-11-03:
+	// (result buffer, planet form id, {longitude, latitude, ...}, the site's form id, 0, 2). It stores the destination in the player; the game takes it from there.
+	struct SurfaceSpot
+	{
+		double       lon;
+		double       lat;
+		std::uint8_t flags[8];  // as the map keeps them next to the coordinates: 1, 1, 1, 0, then the marker type (5)
+	};
+	bool CallLandingRequest(std::uint32_t a_body, std::uint32_t a_site, double a_lon, double a_lat)
+	{
+		SurfaceSpot   spot{ a_lon, a_lat, { 1, 1, 1, 0, 5, 0, 0, 0 } };
+		std::uint64_t result[16]{};
+		__try {
+			reinterpret_cast<void* (*)(void*, std::uint32_t, const void*, std::uint32_t, char, int)>(REL::Offset(0x17DEC70).address())(result, a_body, &spot, a_site, 0, 2);
 			return true;
 		} __except (1) {
 			return false;
@@ -2663,6 +2684,41 @@ namespace
 	constexpr float   kOpenDegrees = 25.0f;   // the head is turned this far left: the list opens
 	constexpr float   kCloseDegrees = 15.0f;  // ... and closes again below this
 
+	// Game thread: the held key while the landing list is open. Asks the game to land the ship at the selected site, the way the star map's travel does.
+	void LandOnSelectedSite()
+	{
+		static Clock::time_point s_lastRequest{};
+		if (Clock::now() - s_lastRequest < std::chrono::seconds(15)) {
+			return;  // a landing is under way: the held key repeats
+		}
+		PlanetMarker site;
+		{
+			std::scoped_lock lock{ g_markersLock };
+			if (g_markers.empty() || g_markersFetchedGen != g_markersGeneration.load()) {
+				REX::INFO("Landing: the list is not ready");
+				HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
+				return;
+			}
+			site = g_markers[std::clamp(g_rightSelected, 0, static_cast<int>(g_markers.size()) - 1)];
+		}
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetSpaceship(true) : nullptr;
+		const auto body = ship ? PlanetOfShip(ship) : 0;
+		if (!site.formId || !body) {
+			REX::INFO("Landing: refused ({} has form id {:08X}, planet {:08X})", site.name, site.formId, body);
+			HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
+			return;
+		}
+		REX::INFO("Landing: requesting {} (form {:08X}) on planet {:08X}, latitude {:.4f} longitude {:.4f}", site.name, site.formId, body, site.lat, site.lon);
+		s_lastRequest = Clock::now();
+		if (!CallLandingRequest(body, site.formId, site.lon, site.lat)) {
+			REX::WARN("Landing: the game's landing request faulted");
+			HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
+			return;
+		}
+		REX::INFO("Landing: request made");
+	}
+
 	// Game thread, at the helm: opens the list when the head is turned left, moves its selection with the wheel, publishes what to draw.
 	void UpdatePanel(RE::TESObjectREFR* a_ship, std::mutex& a_lock)
 	{
@@ -2794,7 +2850,7 @@ namespace
 				}
 				right.selected = g_rightSelected;
 				right.header = std::format("{} SITES", markers.size());
-				right.note = "LANDING COMING SOON";
+				right.note = "HOLD " + SeatInput::KeyLabel() + " TO LAND";
 			}
 		}
 		std::scoped_lock lock{ a_lock };

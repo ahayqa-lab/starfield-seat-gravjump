@@ -221,10 +221,26 @@ namespace
 		std::uintptr_t             arg[3][4]{};   // rcx rdx r8 r9 of the first three hits
 		std::uintptr_t             stack[3][6]{};  // module addresses found on the stack (callers) of the first three hits
 		std::uint32_t              order[3]{};     // global sequence number of the first three hits
+		std::uintptr_t             stackArg[3][3]{};  // the 5th, 6th and 7th argument (rsp+0x28, +0x30, +0x38 at the entry)
+		std::uintptr_t             mem[3][5][8]{};    // 64 bytes behind rcx, rdx, r8, r9 and behind rcx+0x1290 (the star map's destination fields)
+		bool                       memOk[3][5]{};
 	};
 	ExecHit                    g_exec[4];
 	std::atomic<std::uint32_t> g_execSequence{ 0 };
 	std::uintptr_t             g_execBase = 0;
+
+	bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_size)
+	{
+		if (reinterpret_cast<std::uintptr_t>(a_src) < 0x10000) {
+			return false;
+		}
+		__try {
+			std::memcpy(a_dst, a_src, a_size);
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
 
 	LONG CALLBACK OnExecException(EXCEPTION_POINTERS* a_info)
 	{
@@ -244,6 +260,16 @@ namespace
 				h.arg[n][1] = a_info->ContextRecord->Rdx;
 				h.arg[n][2] = a_info->ContextRecord->R8;
 				h.arg[n][3] = a_info->ContextRecord->R9;
+				{
+					const auto stack = reinterpret_cast<const std::uintptr_t*>(a_info->ContextRecord->Rsp);
+					for (int s = 0; s < 3; ++s) {
+						SafeCopy(&h.stackArg[n][s], stack + 5 + s, sizeof(std::uintptr_t));
+					}
+					for (int s = 0; s < 4; ++s) {
+						h.memOk[n][s] = SafeCopy(h.mem[n][s], reinterpret_cast<const void*>(h.arg[n][s]), sizeof(h.mem[n][s]));
+					}
+					h.memOk[n][4] = SafeCopy(h.mem[n][4], reinterpret_cast<const void*>(h.arg[n][0] + 0x1290), sizeof(h.mem[n][4]));
+				}
 				int  k = 0;
 				auto sp = reinterpret_cast<const std::uintptr_t*>(a_info->ContextRecord->Rsp);
 				for (int s = 0; s < 96 && k < 6; ++s) {
@@ -332,7 +358,18 @@ std::string TraceExecutes(const std::uintptr_t* a_addresses, int a_count, int a_
 					out += std::format(" {:X}", v - g_execBase);
 				}
 			}
-			out += '\n';
+			out += std::format("\n      stack args 5-7: {:X} {:X} {:X}\n", g_exec[i].stackArg[n][0], g_exec[i].stackArg[n][1], g_exec[i].stackArg[n][2]);
+			static const char* const kNames[5] = { "rcx", "rdx", "r8", "r9", "rcx+1290" };
+			for (int s = 0; s < 5; ++s) {
+				if (!g_exec[i].memOk[n][s]) {
+					continue;
+				}
+				out += std::format("      mem {}:", kNames[s]);
+				for (const auto w : g_exec[i].mem[n][s]) {
+					out += std::format(" {:X}", w);
+				}
+				out += '\n';
+			}
 		}
 	}
 	return out;
