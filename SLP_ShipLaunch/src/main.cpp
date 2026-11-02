@@ -40,6 +40,7 @@ std::string TraceExecutes(const std::uintptr_t* a_addresses, int a_count, int a_
 namespace
 {
 	constexpr auto kStarMapMenu = "GalaxyStarMapMenu";
+	constexpr auto kMissionMenu = "BSMissionMenu";  // the quest journal (key L); the menu name is the one at RVA 4D7DF20 ("MissionMenu" at 4C80A00 is not a menu name: opening it ended the game)
 	constexpr auto kFlagEditorID = "SLP_AutoExecuteRoute";
 	constexpr float kRequestGravJump = 1.0f;
 	constexpr float kRequestMapTravel = 2.0f;
@@ -1661,6 +1662,17 @@ namespace
 					}
 				}
 			}
+			if (note.empty()) {  // text kept inside the object itself (a short string stored in place)
+				char text[9]{};
+				std::memcpy(text, &q, 8);
+				std::size_t length = 0;
+				while (length < 8 && text[length] >= 0x20 && text[length] < 0x7F) {
+					++length;
+				}
+				if (length >= 4 && (length == 8 || text[length] == 0)) {
+					note = std::format("text \"{}\"", std::string(text, length));
+				}
+			}
 			const auto u32 = static_cast<std::uint32_t>(q);
 			if (note.empty() && (q >> 32) == 0 && u32 > 0x1000 && RE::TESForm::LookupByID(u32)) {
 				note = std::format("form {:08X} \"{}\"", u32, DestinationName(u32));
@@ -1707,6 +1719,162 @@ namespace
 		if (const auto source = RE::Spaceship::LandingEvent::GetEventSource()) {
 			source->RegisterSink(&g_evLanding);
 		}
+	}
+
+	// Dev survey (autotest scenario "questmodel"): the quest journal's data objects (QuestDataModel namespace), found by their vtables, with the journal closed and
+	// again while it is open. Tells whether the game keeps the quest list in memory when the journal is closed.
+	std::string SurveyQuestModel(const char* a_phase)
+	{
+		struct Kind
+		{
+			const char* name;
+			std::size_t vtable;
+			int         dumpMax;
+			std::size_t size;
+		};
+		static const Kind kinds[] = { { "NestedUIValue<Quest>", 0x4C688B8, 4, 0x2D8 }, { "NestedUIValue<Objective>", 0x4C687E8, 3, 0x1C0 }, { "QuestDataModel", 0x4C68D00, 1, 0x100 },
+			{ "ArrayNestedUIValue<Quest>", 0x4C686D8, 1, 0x80 }, { "TUIDataToFlash<QuestsList>", 0x4C68B70, 1, 0x80 }, { "QuestGameEventShuttle", 0x4C68E18, 1, 0x80 } };
+		const auto        base = REL::Offset(0).address();
+		std::uint64_t     values[std::size(kinds)]{};
+		for (std::size_t i = 0; i < std::size(kinds); ++i) {
+			values[i] = base + kinds[i].vtable;
+		}
+		static std::uintptr_t hits[4096];
+		static std::uint64_t  which[4096];
+		const auto            began = Clock::now();
+		const auto            n = FindAnyQwordInProcess(values, std::size(kinds), hits, which, 4096);
+		std::size_t           counts[std::size(kinds)]{};
+		int                   shown[std::size(kinds)]{};
+		for (std::size_t i = 0; i < n; ++i) {
+			for (std::size_t k = 0; k < std::size(kinds); ++k) {
+				if (which[i] == values[k]) {
+					++counts[k];
+					if (shown[k] < kinds[k].dumpMax) {
+						++shown[k];
+						DumpAround(hits[i], 0, kinds[k].size, std::format("{} {} #{}", a_phase, kinds[k].name, shown[k]).c_str());
+					}
+				}
+			}
+		}
+		std::string line;
+		for (std::size_t k = 0; k < std::size(kinds); ++k) {
+			line += std::format(" {} x{}", kinds[k].name, counts[k]);
+		}
+		REX::INFO("Quest survey ({}): {} object(s) in {} ms:{}", a_phase, n, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count(), line);
+		return std::format("questmodel {}:{}", a_phase, line);
+	}
+
+	// Every readable text, form id and small number in the a_size bytes at a_base, as "+offset=value" pairs (for decoding UI data objects).
+	std::string ElementTexts(std::uintptr_t a_base, std::size_t a_size)
+	{
+		std::string out;
+		const auto  moduleBase = REL::Offset(0).address();
+		for (std::size_t off = 0; off < a_size; off += 8) {
+			std::uint64_t q = 0;
+			if (!SafeRead(a_base + off, q) || !q || (q >= moduleBase && q < moduleBase + 0x8000000)) {
+				continue;
+			}
+			if (q > 0x10000 && q < 0x7FFFFFFE0000ull) {
+				for (std::size_t add : { std::size_t(0), std::size_t(8), std::size_t(0x10), std::size_t(0x18), std::size_t(0x20) }) {
+					if (const auto text = Printable(q + add, 100); text.size() > 1) {
+						out += std::format(" +{:X}=\"{}\"", off, text);
+						break;
+					}
+				}
+			} else if (q <= 0xFFFFFFFFull) {
+				const auto u32 = static_cast<std::uint32_t>(q);
+				if (u32 > 0x1000 && RE::TESForm::LookupByID(u32)) {
+					out += std::format(" +{:X}=form {:08X}", off, u32);
+				} else if (u32 < 0x10000) {
+					out += std::format(" +{:X}=#{}", off, u32);
+				}
+			}
+		}
+		return out;
+	}
+
+	std::string ReadEntryText(std::uintptr_t a_entry);  // defined with the landing list below
+
+	// One data element of the quest journal (NestedUIValue<Quest> / <Objective>): the UI values sit 0x20 bytes apart from +0x68 on (type and value at +0x18 of each);
+	// text values are pointers to string pool entries. Texts are shown as text, everything else as hex (the low 32 bits, or the low byte for flags).
+	std::string QuestFieldLine(std::uintptr_t a_element, int a_count, int a_boolFrom, int a_boolTo)
+	{
+		std::string out;
+		for (int k = 0; k < a_count; ++k) {
+			std::uint64_t v = 0;
+			if (!SafeRead(a_element + 0x68 + 0x20 * k, v)) {
+				break;
+			}
+			const auto text = v > 0x10000 && v < 0x7FFFFFFE0000ull ? ReadEntryText(static_cast<std::uintptr_t>(v)) : std::string{};
+			if (!text.empty()) {
+				out += std::format(" [{}]'{}'", k, text.substr(0, 60));
+			} else if (k >= a_boolFrom && k <= a_boolTo) {
+				out += std::format(" [{}]b{}", k, static_cast<unsigned>(v & 0xFF));
+			} else {
+				out += std::format(" [{}]{:X}", k, static_cast<std::uint32_t>(v));
+			}
+		}
+		return out;
+	}
+
+	// Dev survey: the quest list of each QuestDataModel (the list starts at +0x10, its element vector at +0x90/+0x98, elements 0x2D8 bytes apart; found in the
+	// constructors 14F4700 / 14FA300), each quest with its objectives (vector at element +0x288/+0x290, 0x200 bytes apart). The journal can stay closed.
+	std::string SurveyQuestList(const char* a_phase)
+	{
+		const auto            base = REL::Offset(0).address();
+		std::uint64_t         vtable = base + 0x4C68D00;
+		static std::uintptr_t hits[64];
+		static std::uint64_t  which[64];
+		const auto            n = FindAnyQwordInProcess(&vtable, 1, hits, which, 64);
+		std::uint32_t         activeQuest = 0;
+		SafeRead(base + 0x5E6D6C8, activeQuest);
+		std::string summary = std::format("questlist {}: active quest id {:08X}", a_phase, activeQuest);
+		for (std::size_t i = 0; i < n; ++i) {
+			std::uint64_t begin = 0, end = 0;
+			SafeRead(hits[i] + 0x90, begin);
+			SafeRead(hits[i] + 0x98, end);
+			const auto count = begin > 0x10000 && end > begin && (end - begin) % 0x2D8 == 0 && (end - begin) / 0x2D8 <= 200 ? (end - begin) / 0x2D8 : 0;
+			if (!count) {
+				continue;  // not a model (the scan also finds its own copy of the vtable value on the stack)
+			}
+			REX::INFO("Quest list ({}): model {:X}: element vector {:X}..{:X} = {} quest(s); active quest id {:08X}", a_phase, hits[i], begin, end, count, activeQuest);
+			summary += std::format(", model {:X} = {} quest(s)", hits[i], count);
+			for (std::uint64_t k = 0; k < count && k < 40; ++k) {
+				const auto    quest = static_cast<std::uintptr_t>(begin + k * 0x2D8);
+				std::uint64_t objBegin = 0, objEnd = 0;
+				SafeRead(quest + 0x288, objBegin);
+				SafeRead(quest + 0x290, objEnd);
+				const auto objectives = objBegin > 0x10000 && objEnd >= objBegin && (objEnd - objBegin) % 0x200 == 0 ? (objEnd - objBegin) / 0x200 : 0;
+				REX::INFO("Quest list ({}): quest {} ({} objective(s)):{}", a_phase, k, objectives, QuestFieldLine(quest, 16, 9, 14));
+				for (std::uint64_t j = 0; j < objectives && j < 12; ++j) {
+					REX::INFO("Quest list ({}):   objective {}.{}:{}", a_phase, k, j, QuestFieldLine(static_cast<std::uintptr_t>(objBegin + j * 0x200), 15, 99, 99));
+				}
+			}
+		}
+		return summary;
+	}
+
+	// Dev survey: every NestedUIValue<Quest> (0x2D8 bytes) and NestedUIValue<Objective> (0x200 bytes) object in the process with its readable texts; only objects that
+	// have any text are listed (the empty ones are unfilled slots or the scanner's own stack copies).
+	std::string SurveyQuestElements(const char* a_phase)
+	{
+		const auto            base = REL::Offset(0).address();
+		std::uint64_t         values[2] = { base + 0x4C688B8, base + 0x4C687E8 };
+		static std::uintptr_t hits[4096];
+		static std::uint64_t  which[4096];
+		const auto            n = FindAnyQwordInProcess(values, 2, hits, which, 4096);
+		int                   filled[2]{}, total[2]{};
+		for (std::size_t i = 0; i < n; ++i) {
+			const int kind = which[i] == values[0] ? 0 : 1;
+			++total[kind];
+			const auto text = ElementTexts(hits[i] + 0x28, kind == 0 ? 0x2D8 - 0x28 : 0x200 - 0x28);
+			if (text.find('"') == std::string::npos || filled[kind] >= 60) {
+				continue;
+			}
+			++filled[kind];
+			REX::INFO("Quest elements ({}): {} at {:X}:{}", a_phase, kind == 0 ? "Quest" : "Objective", hits[i], text);
+		}
+		return std::format("questelements {}: {} quest object(s) ({} with text), {} objective object(s) ({} with text)", a_phase, total[0], filled[0], total[1], filled[1]);
 	}
 
 	void SurveyMarkerStrings()
@@ -1992,6 +2160,7 @@ namespace
 	std::mutex                g_markersLock;
 	std::vector<PlanetMarker> g_markers;                 // guarded by g_markersLock
 	int                       g_markersFetchedGen = -1;  // guarded by g_markersLock
+	std::uint32_t             g_markersBody = 0;         // the planet the list was read for (0: the ship was not orbiting one); guarded by g_markersLock
 	std::atomic_int           g_markersGeneration{ 0 };  // bumped when the ship arrives somewhere: the list is read again
 	std::atomic_bool          g_fetching{ false };
 	std::atomic_bool          g_fetchMapOpen{ false };   // the UI thread keeps the map invisible while this is set
@@ -2413,15 +2582,21 @@ namespace
 	// The planet the ship is orbiting: its landing sites straight from the game's own builder, no star map involved (game thread, about 2 ms).
 	// The records are 0x80 bytes: +0 form id of the place, +8 / +0x10 / +0x18 name / suffix / quest line (string pool entries), +0x40 / +0x48 latitude / longitude
 	// (radians), +0x68 type. The builder's result vector is left to the game's allocator and never freed (a few KB per planet, read once per arrival).
-	std::vector<PlanetMarker> ReadMarkersDirect()
+	std::vector<PlanetMarker> ReadMarkersDirect(std::uint32_t* a_bodyOut = nullptr)
 	{
 		std::vector<PlanetMarker> list;
 		const auto                player = RE::PlayerCharacter::GetSingleton();
 		const auto                ship = player ? player->GetSpaceship(true) : nullptr;
+		if (a_bodyOut) {
+			*a_bodyOut = 0;
+		}
 		if (!ship) {
 			return list;
 		}
 		std::uint32_t body = PlanetOfShip(ship);
+		if (a_bodyOut) {
+			*a_bodyOut = body;
+		}
 		if (!body) {
 			return list;
 		}
@@ -2450,6 +2625,99 @@ namespace
 			m.type = type;
 			SafeRead(rec, m.formId);
 			AddMarker(list, std::move(m));
+		}
+		return list;
+	}
+
+	// --- The quest journal's data, read straight from the game's own data model (no journal, no menu) ---
+	// The game keeps the journal's data (QuestDataModel) alive and filled from the moment a save is loaded: 17 quests in the test save with names, texts, form ids
+	// and objectives, also while the journal was never opened. The model is one entry of the UI data model manager's array (manager = global at RVA 61DF6C0,
+	// array size u32 at +0x34, array pointer at +0x38; filled by 15ACA60). Its quest list: element vector at +0x90/+0x98, 0x2D8 bytes per quest; the UI values of
+	// a quest sit 0x20 apart from element +0x68 (text values are string pool entries); the objectives are a vector at element +0x288/+0x290, 0x200 bytes each.
+	struct QuestObjective
+	{
+		std::string   text;
+		std::uint32_t order{ 0 };  // the journal's order number of the objective
+	};
+	struct QuestInfo
+	{
+		std::string                 name;
+		std::string                 description;
+		std::uint32_t               formId{ 0 };   // the quest's full form id (plugin index in the top byte)
+		std::uint32_t               category{ 0 }; // 1 main story, 2 faction, 3 other (read from the test save, not yet certain)
+		std::uint32_t               group{ 0 };    // a second sort value (0xFFFFFFFF for none)
+		std::uint8_t                flags[6]{};    // six yes/no values of the journal entry; their meaning is not decoded yet
+		std::vector<QuestObjective> objectives;
+	};
+
+	std::uintptr_t FindQuestModel()
+	{
+		std::uintptr_t manager = 0, data = 0;
+		std::uint32_t  size = 0;
+		const auto     base = REL::Offset(0).address();
+		if (!SafeRead(base + 0x61DF6C0, manager) || !manager || !SafeRead(manager + 0x34, size) || !SafeRead(manager + 0x38, data) || !data || size > 256) {
+			return 0;
+		}
+		for (std::uint32_t i = 0; i < size; ++i) {
+			std::uintptr_t model = 0;
+			std::uint64_t  vtable = 0;
+			if (SafeRead(data + 8ull * i, model) && model && SafeRead(model, vtable) && vtable == base + 0x4C68D00) {
+				return model;
+			}
+		}
+		return 0;
+	}
+
+	std::string ReadLongEntryText(std::uintptr_t a_entry, std::size_t a_max)
+	{
+		char buffer[400]{};
+		if (!a_entry || a_max > 390 || !SafeRead(a_entry + 0x18, buffer, a_max)) {
+			return {};
+		}
+		std::string out;
+		for (std::size_t i = 0; i < a_max && buffer[i]; ++i) {
+			out += buffer[i] >= 0x20 && buffer[i] < 0x7F ? buffer[i] : '?';
+		}
+		return out;
+	}
+
+	std::vector<QuestInfo> ReadQuestsDirect()
+	{
+		std::vector<QuestInfo> list;
+		const auto             model = FindQuestModel();
+		std::uint64_t          begin = 0, end = 0;
+		if (!model || !SafeRead(model + 0x90, begin) || !SafeRead(model + 0x98, end) || begin < 0x10000 || end < begin || (end - begin) % 0x2D8 != 0 || (end - begin) / 0x2D8 > 200) {
+			return list;
+		}
+		const auto text = [](std::uintptr_t a_at, std::size_t a_max) {
+			std::uint64_t entry = 0;
+			return SafeRead(a_at, entry) && entry > 0x10000 ? ReadLongEntryText(static_cast<std::uintptr_t>(entry), a_max) : std::string{};
+		};
+		for (std::uint64_t q = begin; q < end; q += 0x2D8) {
+			QuestInfo info;
+			info.name = text(q + 0x68, 120);
+			if (info.name.empty()) {
+				continue;  // an unfilled slot
+			}
+			info.description = text(q + 0x88, 380);
+			SafeRead(q + 0x108, info.category);
+			SafeRead(q + 0x128, info.group);
+			SafeRead(q + 0x148, info.formId);
+			for (int f = 0; f < 6; ++f) {
+				SafeRead(q + 0x188 + 0x20 * f, info.flags[f]);
+			}
+			std::uint64_t objBegin = 0, objEnd = 0;
+			if (SafeRead(q + 0x288, objBegin) && SafeRead(q + 0x290, objEnd) && objBegin > 0x10000 && objEnd >= objBegin && (objEnd - objBegin) % 0x200 == 0 && (objEnd - objBegin) / 0x200 <= 64) {
+				for (std::uint64_t o = objBegin; o < objEnd; o += 0x200) {
+					QuestObjective objective;
+					objective.text = text(o + 0x68, 200);
+					SafeRead(o + 0xC8, objective.order);
+					if (!objective.text.empty()) {
+						info.objectives.push_back(std::move(objective));
+					}
+				}
+			}
+			list.push_back(std::move(info));
 		}
 		return list;
 	}
@@ -2541,10 +2809,17 @@ namespace
 		const auto generation = g_markersGeneration.load();
 		SFSE::GetTaskInterface()->AddTask([generation] {
 			const auto began = Clock::now();
-			auto       best = ReadMarkersDirect();
-			REX::INFO("Landing sites: {} marker(s) read directly in {} us", best.size(), std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count());
-			for (const auto& m : best) {
-				REX::INFO("Landing sites:   \"{}\"{} lat {:.4f} lon {:.4f} type {} id {:08X}{}", m.name, m.suffix, m.lat, m.lon, m.type, m.formId, m.quest.empty() ? "" : " quest: " + m.quest);
+			std::uint32_t body = 0;
+			auto          best = ReadMarkersDirect(&body);
+			static std::uint32_t s_loggedBody = 0xFFFFFFFF;  // an empty list is read again every few seconds: log only when the planet or the count changes
+			static std::size_t   s_loggedCount = 0;
+			if (body != s_loggedBody || best.size() != s_loggedCount) {
+				s_loggedBody = body;
+				s_loggedCount = best.size();
+				REX::INFO("Landing sites: {} marker(s) read directly in {} us (planet {:08X})", best.size(), std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count(), body);
+				for (const auto& m : best) {
+					REX::INFO("Landing sites:   \"{}\"{} lat {:.4f} lon {:.4f} type {} id {:08X}{}", m.name, m.suffix, m.lat, m.lon, m.type, m.formId, m.quest.empty() ? "" : " quest: " + m.quest);
+				}
 			}
 			if (best.empty()) {
 				g_fetchFailedAt = Clock::now();
@@ -2553,6 +2828,7 @@ namespace
 				std::scoped_lock lock{ g_markersLock };
 				g_markers = std::move(best);
 				g_markersFetchedGen = generation;
+				g_markersBody = body;
 			}
 			g_fetching = false;
 		});
@@ -2691,19 +2967,19 @@ namespace
 		if (Clock::now() - s_lastRequest < std::chrono::seconds(15)) {
 			return;  // a landing is under way: the held key repeats
 		}
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetSpaceship(true) : nullptr;
+		const auto body = ship ? PlanetOfShip(ship) : 0;
 		PlanetMarker site;
 		{
 			std::scoped_lock lock{ g_markersLock };
-			if (g_markers.empty() || g_markersFetchedGen != g_markersGeneration.load()) {
+			if (g_markers.empty() || g_markersFetchedGen != g_markersGeneration.load() || g_markersBody != body) {  // the list must be the one of the planet in orbit now
 				REX::INFO("Landing: the list is not ready");
 				HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
 				return;
 			}
 			site = g_markers[std::clamp(g_rightSelected, 0, static_cast<int>(g_markers.size()) - 1)];
 		}
-		const auto player = RE::PlayerCharacter::GetSingleton();
-		const auto ship = player ? player->GetSpaceship(true) : nullptr;
-		const auto body = ship ? PlanetOfShip(ship) : 0;
 		if (!site.formId || !body) {
 			REX::INFO("Landing: refused ({} has form id {:08X}, planet {:08X})", site.name, site.formId, body);
 			HudUi::PlaySound("UICockpitHUDWeaponChargeDepleted");
@@ -2772,11 +3048,19 @@ namespace
 		} else if (g_rightOpen && left > -kCloseDegrees) {
 			g_rightOpen = false;
 		}
-		if (g_rightOpen && !g_fetching.load() && now - g_fetchFailedAt > std::chrono::seconds(20)) {
+		// The list belongs to the planet the ship orbits: it is read again when that changes (an arrival, or a flight to another planet of the system), and an
+		// empty list (not in orbit yet, a planet without known sites) is tried again every few seconds. Reading costs about 2 ms.
+		static std::uint32_t     s_bodyNow = 0;
+		static Clock::time_point s_bodyChecked{};
+		if (g_rightOpen && now - s_bodyChecked > std::chrono::milliseconds(1000)) {
+			s_bodyChecked = now;
+			s_bodyNow = PlanetOfShip(a_ship);
+		}
+		if (g_rightOpen && !g_fetching.load()) {
 			bool stale = false;
 			{
 				std::scoped_lock lock{ g_markersLock };
-				stale = g_markersFetchedGen != g_markersGeneration.load();
+				stale = g_markersFetchedGen != g_markersGeneration.load() || g_markersBody != s_bodyNow || (g_markers.empty() && now - g_fetchFailedAt > std::chrono::seconds(3));
 			}
 			if (stale && !IsBlockingMenuOpen()) {
 				StartMarkerFetch();
@@ -2831,10 +3115,11 @@ namespace
 			{
 				std::scoped_lock lock{ g_markersLock };
 				markers = g_markers;
-				ready = g_markersFetchedGen == g_markersGeneration.load();
+				ready = g_markersFetchedGen == g_markersGeneration.load() && g_markersBody == s_bodyNow;
 			}
 			if (!ready || markers.empty()) {
-				right.rows.push_back({ g_fetching.load() || !ready ? "READING THE MAP..." : "NO SITES FOUND", 0.0f, 0, 0, "..." });
+				right.rows.push_back({ !ready ? "READING THE MAP..." : s_bodyNow == 0 ? "NOT IN ORBIT OF A PLANET" : "NO SITES FOUND", 0.0f, 0, 0, "..." });
+				right.header = "0 SITES";
 				right.selected = 0;
 			} else {
 				if (!g_panelOpen) {
@@ -3994,6 +4279,52 @@ namespace
 				std::this_thread::sleep_for(std::chrono::seconds(4));
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
+			}).detach();
+		} else if (a_config.scenario == "questread") {
+			// The quest journal's data read directly (no scan, no menu): how fast, how many quests, a check of the quest form ids.
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				const auto began = Clock::now();
+				const auto quests = OnGameThread<std::vector<QuestInfo>>([] { return ReadQuestsDirect(); }, std::chrono::seconds(10)).value_or(std::vector<QuestInfo>{});
+				Report(std::format("questread: {} quest(s) in {} us (including the hand-over to the game thread)", quests.size(),
+					std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count()));
+				for (const auto& q : quests) {
+					const auto form = OnGameThread<std::string>([id = q.formId] {
+						const auto f = RE::TESForm::LookupByID(id);
+						return f ? std::format("form type {} '{}'", static_cast<int>(f->GetFormType()), DestinationName(id)) : std::string{ "no form" };
+					}, std::chrono::seconds(5)).value_or("?");
+					Report(std::format("questread: {:08X} '{}' category {} group {:X} flags {}{}{}{}{}{} {} objective(s) | {}", q.formId, q.name, q.category, q.group, q.flags[0], q.flags[1], q.flags[2],
+						q.flags[3], q.flags[4], q.flags[5], q.objectives.size(), form));
+				}
+			}).detach();
+		} else if (a_config.scenario == "questlist") {
+			// RE: the quest list straight from the game's data model, journal closed (no menu is opened).
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				Report(SurveyQuestList("closed"));
+			}).detach();
+		} else if (a_config.scenario == "questmodel") {
+			// RE: is the quest list in memory while the journal is closed? Survey, open the journal from code (UIMessageQueue, no keys), survey again, close it.
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				Report(SurveyQuestList("journal closed"));
+				OnGameThread<bool>([] {
+					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kMissionMenu), RE::UI_MESSAGE_TYPE::kShow);
+					return true;
+				});
+				std::this_thread::sleep_for(std::chrono::seconds(8));
+				const auto open = OnGameThread<bool>([] {
+					const auto ui = RE::UI::GetSingleton();
+					return ui && ui->GetMenu(kMissionMenu) != nullptr;
+				}, std::chrono::seconds(5)).value_or(false);
+				Report(std::format("questmodel: after 8 s the journal is {}", open ? "open" : "NOT open"));
+				Report(SurveyQuestList("journal open"));
+				OnGameThread<bool>([] {
+					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kMissionMenu), RE::UI_MESSAGE_TYPE::kHide);
+					return true;
+				});
+				std::this_thread::sleep_for(std::chrono::seconds(6));
+				Report(SurveyQuestList("journal closed again"));
 			}).detach();
 		} else if (a_config.scenario == "locations") {
 			// The places named like the markers: their records' three handle fields (+0xD8, +0xDC, +0xE8), read without any travel.
