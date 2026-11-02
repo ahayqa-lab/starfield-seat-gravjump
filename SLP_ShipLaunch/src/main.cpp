@@ -1529,6 +1529,18 @@ std::atomic_int       g_devForceLook{ 0 };  // harness only: 1 = the left list i
 		return free;
 	}
 
+	// --- The galaxy's own data: where each system is ---
+	// 2334600(from, to, float[3]) is what the jump distance is made of (2334530): the offset between two systems' positions (the galaxy database's component
+	// "CTSystemParsecLocation", read with 1409117A0), in parsecs. Returns true when both systems have a position.
+	bool CallSystemOffset(std::uint32_t a_from, std::uint32_t a_to, float* a_out)
+	{
+		__try {
+			return (reinterpret_cast<std::uint64_t (*)(std::uint32_t, std::uint32_t, float*)>(REL::Offset(0x2334600).address())(a_from, a_to, a_out) & 0xFF) != 0;
+		} __except (1) {
+			return false;
+		}
+	}
+
 	// --- Quests with a place to go to (read-only survey, to the log) ---
 	// The game keeps a table of the star map targets of the quests that have one (std::map<quest id, std::set<place id>>, the same table the "Mission" jump reads
 	// for the active quest). This walks all of it once: which quests, their flags, their places and the system each place is in.
@@ -4602,6 +4614,53 @@ std::atomic_int       g_devForceLook{ 0 };  // harness only: 1 = the left list i
 				std::this_thread::sleep_for(std::chrono::seconds(4));
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
+			}).detach();
+		} else if (a_config.scenario == "galaxymap") {
+			// Can we draw our own map? Every star's position (from the game's own system-offset function, relative to SOL) and how many planets / moons it has.
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				const auto lines = OnGameThread<std::vector<std::string>>([] {
+					std::vector<std::string> out;
+					std::vector<std::uint32_t> stars;
+					std::uint32_t sol = 0;
+					for (const auto& entry : g_names) {
+						const auto form = RE::TESForm::LookupByID(entry.first);
+						if (form && form->GetFormType() == RE::FormType::kSTDT) {
+							stars.push_back(entry.first);
+							if (entry.second == "Sol" || entry.second == "SOL") {
+								sol = entry.first;
+							}
+						}
+					}
+					out.push_back(std::format("stars {} sol {:08X}", stars.size(), sol));
+					const auto& planets = GetPlanetOfSystem();
+					int         withPosition = 0;
+					float       lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+					std::string csv = "id,name,x,y,z,planets\n";
+					for (const auto id : stars) {
+						float offset[3]{};
+						const bool ok = sol && CallSystemOffset(sol, id, offset);
+						const auto it = planets.find(id);
+						const auto count = it == planets.end() ? 0 : it->second.size();
+						if (ok) {
+							++withPosition;
+							for (int i = 0; i < 3; ++i) {
+								lo[i] = std::min(lo[i], offset[i]);
+								hi[i] = std::max(hi[i], offset[i]);
+							}
+						}
+						csv += std::format("{:08X},{},{:.3f},{:.3f},{:.3f},{}\n", id, DestinationName(id), offset[0], offset[1], offset[2], count);
+						if (out.size() < 14) {
+							out.push_back(std::format("{} ({:08X}): {} x {:.2f} y {:.2f} z {:.2f} pc, {} planets/moons", DestinationName(id), id, ok ? "at" : "NO POSITION", offset[0], offset[1], offset[2], count));
+						}
+					}
+					std::ofstream(kAutotestDir / "galaxy_systems.csv", std::ios::trunc) << csv;
+					out.push_back(std::format("{} of {} stars have a position; box x {:.1f}..{:.1f} y {:.1f}..{:.1f} z {:.1f}..{:.1f} pc; planet table: {} systems", withPosition, stars.size(), lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], planets.size()));
+					return out;
+				}, std::chrono::seconds(20)).value_or(std::vector<std::string>{ "game thread unresponsive" });
+				for (const auto& line : lines) {
+					Report("galaxymap: " + line);
+				}
 			}).detach();
 		} else if (a_config.scenario == "questui") {
 			// Visual check of the quest icons and window: the left list is forced open on the first system with quests (the screenshot is taken by the caller).
