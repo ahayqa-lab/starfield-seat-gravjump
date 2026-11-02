@@ -6,6 +6,8 @@
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <format>
 #include <string>
 #include <thread>
@@ -206,6 +208,132 @@ std::string WatchWritesMulti(const std::uintptr_t* a_addresses, int a_count, int
 			}
 		}
 		out += '\n';
+	}
+	return out;
+}
+
+// ---- execute breakpoints (RE tool, 2026-11-03): which game functions run, in what order, with which arguments (up to four entry addresses) ----
+namespace
+{
+	struct ExecHit
+	{
+		std::atomic<std::uint32_t> count{ 0 };
+		std::uintptr_t             arg[3][4]{};   // rcx rdx r8 r9 of the first three hits
+		std::uintptr_t             stack[3][6]{};  // module addresses found on the stack (callers) of the first three hits
+		std::uint32_t              order[3]{};     // global sequence number of the first three hits
+	};
+	ExecHit                    g_exec[4];
+	std::atomic<std::uint32_t> g_execSequence{ 0 };
+	std::uintptr_t             g_execBase = 0;
+
+	LONG CALLBACK OnExecException(EXCEPTION_POINTERS* a_info)
+	{
+		const auto hit = static_cast<std::uint32_t>(a_info->ContextRecord->Dr6 & 0xF);
+		if (a_info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !hit) {
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
+		for (int i = 0; i < 4; ++i) {
+			if (!(hit & (1u << i))) {
+				continue;
+			}
+			auto&      h = g_exec[i];
+			const auto n = h.count++;
+			if (n < 3) {
+				h.order[n] = ++g_execSequence;
+				h.arg[n][0] = a_info->ContextRecord->Rcx;
+				h.arg[n][1] = a_info->ContextRecord->Rdx;
+				h.arg[n][2] = a_info->ContextRecord->R8;
+				h.arg[n][3] = a_info->ContextRecord->R9;
+				int  k = 0;
+				auto sp = reinterpret_cast<const std::uintptr_t*>(a_info->ContextRecord->Rsp);
+				for (int s = 0; s < 96 && k < 6; ++s) {
+					std::uintptr_t value = 0;
+					__try {
+						value = sp[s];
+					} __except (EXCEPTION_EXECUTE_HANDLER) {
+						break;
+					}
+					if (value >= g_execBase && value < g_execBase + 0x10000000) {
+						h.stack[n][k++] = value;
+					}
+				}
+			}
+		}
+		a_info->ContextRecord->EFlags |= 0x10000;  // resume flag: run the instruction instead of trapping on it again
+		a_info->ContextRecord->Dr6 = 0;
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+
+	void SetExecRegisters(const std::uintptr_t* a_addresses, int a_count, bool a_enable)
+	{
+		const auto self = GetCurrentThreadId();
+		const auto snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		THREADENTRY32 entry{ sizeof(entry) };
+		for (BOOL ok = Thread32First(snap, &entry); ok; ok = Thread32Next(snap, &entry)) {
+			if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == self) {
+				continue;
+			}
+			const auto thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
+			if (!thread) {
+				continue;
+			}
+			if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+				CONTEXT ctx{};
+				ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+				if (GetThreadContext(thread, &ctx)) {
+					std::uintptr_t* regs[4] = { reinterpret_cast<std::uintptr_t*>(&ctx.Dr0), reinterpret_cast<std::uintptr_t*>(&ctx.Dr1),
+						reinterpret_cast<std::uintptr_t*>(&ctx.Dr2), reinterpret_cast<std::uintptr_t*>(&ctx.Dr3) };
+					for (int i = 0; i < 4; ++i) {
+						ctx.Dr7 &= ~((3ull << (2 * i)) | (0xFull << (16 + 4 * i)));  // enable bits off, R/W = 00 (execute) and LEN = 00
+						if (a_enable && i < a_count) {
+							*regs[i] = a_addresses[i];
+							ctx.Dr7 |= (1ull << (2 * i));
+						} else {
+							*regs[i] = 0;
+						}
+					}
+					SetThreadContext(thread, &ctx);
+				}
+				ResumeThread(thread);
+			}
+			CloseHandle(thread);
+		}
+		CloseHandle(snap);
+	}
+}
+
+// Arms execute breakpoints on up to four function entries for a_milliseconds (call from a helper thread). One report line per address: hit count, and for the first
+// three hits the order across all addresses, the first four argument registers and the module addresses on the stack (callers).
+std::string TraceExecutes(const std::uintptr_t* a_addresses, int a_count, int a_milliseconds)
+{
+	g_execBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	for (auto& h : g_exec) {
+		h.count = 0;
+		std::memset(h.arg, 0, sizeof(h.arg));
+		std::memset(h.stack, 0, sizeof(h.stack));
+		std::memset(h.order, 0, sizeof(h.order));
+	}
+	g_execSequence = 0;
+	if (a_count > 4) {
+		a_count = 4;
+	}
+	const auto handler = AddVectoredExceptionHandler(1, OnExecException);
+	SetExecRegisters(a_addresses, a_count, true);
+	std::this_thread::sleep_for(std::chrono::milliseconds(a_milliseconds));
+	SetExecRegisters(a_addresses, a_count, false);
+	RemoveVectoredExceptionHandler(handler);
+	std::string out = std::format("traced {} function(s) for {} ms:\n", a_count, a_milliseconds);
+	for (int i = 0; i < a_count; ++i) {
+		out += std::format("  rva {:X}: {} hit(s)\n", a_addresses[i] - g_execBase, g_exec[i].count.load());
+		for (int n = 0; n < 3 && n < static_cast<int>(g_exec[i].count.load()); ++n) {
+			out += std::format("    hit #{} (seq {}): rcx {:X} rdx {:X} r8 {:X} r9 {:X}; callers:", n + 1, g_exec[i].order[n], g_exec[i].arg[n][0], g_exec[i].arg[n][1], g_exec[i].arg[n][2], g_exec[i].arg[n][3]);
+			for (const auto v : g_exec[i].stack[n]) {
+				if (v) {
+					out += std::format(" {:X}", v - g_execBase);
+				}
+			}
+			out += '\n';
+		}
 	}
 	return out;
 }

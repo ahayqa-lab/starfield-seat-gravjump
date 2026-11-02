@@ -35,6 +35,7 @@
 #include "seatinput.h"
 std::string WatchWrites(std::uintptr_t a_address, int a_milliseconds);  // watch.cpp (hardware write watchpoint)
 std::string WatchWritesMulti(const std::uintptr_t* a_addresses, int a_count, int a_milliseconds);  // watch.cpp (up to four 8-byte slots, with the writers' callers)
+std::string TraceExecutes(const std::uintptr_t* a_addresses, int a_count, int a_milliseconds);  // watch.cpp (execute breakpoints on up to four function entries)
 
 namespace
 {
@@ -1861,6 +1862,41 @@ namespace
 
 	// Which code fills the map's marker definitions? The latitude slot (+0xB8) of up to four BodyPOIDef objects is watched for writes for a while; meanwhile the
 	// map is switched to another planet and back, so the game refreshes the markers. The writers and their callers go to the log.
+	// Which game functions run when the player picks a landing site / travels from the star map? Execute breakpoints on four candidates for 90 s; the first hits
+	// (order, arguments, callers) go to the log. Set 0: the map's selection and fast-travel code; set 1: the landing natives and the hint button handler.
+	void TraceLanding(int a_set)
+	{
+		static const std::uint64_t sets[2][4] = {
+			{ 0x16BBDE0, 0x1A28CD0, 0x16BA600, 0x16D3C20 },  // the map's travel action, player fast travel, destination planner, travel executor
+			{ 0x1F1C750, 0x1FC9D40, 0x168A6A0, 0x17DEC70 }   // EnableWithLanding, SetForcedLandingMarker, cursor -> place, far travel request
+		};
+		std::uintptr_t addresses[4];
+		for (int i = 0; i < 4; ++i) {
+			addresses[i] = REL::Offset(sets[a_set][i]).address();
+		}
+		REX::INFO("Trace set {} armed for 90 s: open the star map, pick a landing site and travel / land now", a_set);
+		const auto report = TraceExecutes(addresses, 4, 90000);
+		REX::INFO("Trace set {} result: {}", a_set, report);
+	}
+
+	// The star map's selected destination / landing target: StarMapMenu +0x1280..+0x12C0 and what its pointers point at (log, dev key).
+	void DumpTravelFields()
+	{
+		const auto menu = GetStarMap();
+		if (!menu) {
+			REX::INFO("Travel fields: the star map is not open");
+			return;
+		}
+		const auto base = reinterpret_cast<std::uintptr_t>(menu);
+		DumpAround(base + 0x1280, 0, 0x50, "StarMapMenu +0x1280 (route count, legs, destination struct)");
+		for (std::size_t off = 0x1280; off < 0x12D0; off += 8) {
+			std::uint64_t q = 0;
+			if (SafeRead(base + off, q) && q > 0x10000 && q < 0x00007FFFFFFFFFFF) {
+				DumpAround(static_cast<std::uintptr_t>(q), 0, 0x40, std::format("object at StarMapMenu +{:X}", off).c_str());
+			}
+		}
+	}
+
 	void WatchMarkerFill()
 	{
 		const auto base = REL::Offset(0).address();
@@ -2198,6 +2234,19 @@ namespace
 			return static_cast<std::uint32_t>(out[0]);
 		} __except (1) {
 			return 0;
+		}
+	}
+
+	// The player's fast travel to a place (RVA 1A28CD0, what Game.FastTravel and the star map's travel run): the destination is a FORM ID (the marker reference),
+	// loaded through the game's own form loader; flags are 0 for a plain travel. Game thread only. Moves the player!
+	bool CallPlayerFastTravel(std::uint32_t a_destinationId, std::uint8_t a_flag3 = 0, std::uint8_t a_flag4 = 0, std::uint8_t a_flag5 = 0)
+	{
+		__try {
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			reinterpret_cast<void (*)(void*, std::uint32_t, std::uint8_t, std::uint8_t, std::uint8_t)>(REL::Offset(0x1A28CD0).address())(player, a_destinationId, a_flag3, a_flag4, a_flag5);
+			return true;
+		} __except (1) {
+			return false;
 		}
 	}
 
@@ -2570,7 +2619,7 @@ namespace
 		if (!enabled) {
 			return;
 		}
-		REX::INFO("Dev keys are on: Caps Lock = star map snapshot, Scroll Lock = watch who fills the markers (open the star map on a planet first); the landing event is logged");
+		REX::INFO("Dev keys are on: Caps Lock = star map snapshot, Scroll Lock / Num Lock = trace the landing code (90 s each) (open the star map on a planet first); the landing event is logged");
 		g_devEvents = true;
 		std::thread([] {
 			bool was = false;
@@ -2581,6 +2630,7 @@ namespace
 					static int s_snapshot = 0;
 					REX::INFO("=== Snapshot #{} (Caps Lock) ===", ++s_snapshot);
 					SurveyStarMapModels();
+					DumpTravelFields();
 					SurveyLandingMarkers();  // the "Landing Area" the game creates when a landing target is set
 					REX::INFO("=== Snapshot #{} done ===", s_snapshot);
 				}
@@ -2588,9 +2638,15 @@ namespace
 				static bool wasScroll = false;
 				const bool  scroll = IsKeyDown(0x91);  // VK_SCROLL
 				if (scroll && !wasScroll) {
-					WatchMarkerFill();
+					TraceLanding(0);
 				}
 				wasScroll = scroll;
+				static bool wasNum = false;
+				const bool  num = IsKeyDown(0x90);  // VK_NUMLOCK
+				if (num && !wasNum) {
+					TraceLanding(1);
+				}
+				wasNum = num;
 			}
 		}).detach();
 	}
@@ -3977,6 +4033,126 @@ namespace
 				std::istringstream lines(text);
 				for (std::string line; std::getline(lines, line);) {
 					Report("direct: " + line);
+				}
+			}).detach();
+		} else if (a_config.scenario == "maptravel") {
+			// UNATTENDED ONLY (moves the ship / player; the saves are restored afterwards): the map's own travel to a landing site: open the map, set the site as
+			// the route destination, execute the route (the code the grav jump from the panel already uses). Option site=<name part>.
+			const auto        it = a_config.options.find("site");
+			const std::string wanted = it == a_config.options.end() ? "Lodge" : it->second;
+			Report("maptravel: reading the landing sites");
+			std::thread([wanted] {
+				const auto markers = OnGameThread<std::vector<PlanetMarker>>([] { return ReadMarkersDirect(); }, std::chrono::seconds(10)).value_or(std::vector<PlanetMarker>{});
+				const PlanetMarker* target = nullptr;
+				for (const auto& m : markers) {
+					Report(std::format("maptravel: site '{}'{} id {:08X}", m.name, m.suffix, m.formId));
+					if (!target && m.name.find(wanted) != std::string::npos) {
+						target = &m;
+					}
+				}
+				if (!target) {
+					Report("maptravel: no such site");
+					return;
+				}
+				Report(std::format("maptravel: start: travelling to '{}' (id {:08X})", target->name, target->formId));
+				SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow); });
+				auto travel = std::make_shared<MapTravel>(target->formId);
+				auto running = std::make_shared<std::atomic_bool>(true);
+				std::thread([travel, running] {
+					while (*running) {
+						SFSE::GetTaskInterface()->AddTask([travel, running] {
+							if (*running && !travel->Tick()) {
+								*running = false;
+							}
+						});
+						std::this_thread::sleep_for(kTravelTick);
+					}
+					Report("maptravel: the travel helper finished");
+				}).detach();
+				for (int i = 1; i <= 14; ++i) {
+					std::this_thread::sleep_for(std::chrono::seconds(4));
+					const auto where = OnGameThread<std::string>([] {
+						const auto player = RE::PlayerCharacter::GetSingleton();
+						const auto cell = player ? player->parentCell : nullptr;
+						const auto ship = player ? player->GetSpaceship(true) : nullptr;
+						return std::format("{} | cell '{}' | in space {} | ship {}", DescribePlayerPosition(), cell && cell->GetFormEditorID() ? cell->GetFormEditorID() : "?",
+							player ? player->IsInSpace(true) : false, ship ? DescribePlayerShip() : std::string("none"));
+					}, std::chrono::seconds(3)).value_or("game thread busy (loading?)");
+					Report(std::format("maptravel: +{} s: {}", i * 4, where));
+				}
+			}).detach();
+		} else if (a_config.scenario == "plotsite") {
+			// can the game's route builder plot a course to a landing site (the marker ids)? Nothing is executed.
+			Report("plotsite: plotting a route to each landing site");
+			std::thread([] {
+				const auto text = OnGameThread<std::string>([] {
+					std::string log;
+					const auto  markers = ReadMarkersDirect();
+					for (const auto& m : markers) {
+						int  result = -1;
+						const auto legs = PlotRouteTo(m.formId, result);
+						log += std::format("'{}' id {:08X}: builder result {}, {} leg(s):", m.name, m.formId, result, legs.size());
+						for (const auto& leg : legs) {
+							log += std::format(" [system {:08X} dest {:08X}]", leg.system, leg.destination);
+						}
+						log += '\n';
+					}
+					int  result = -1;
+					const auto legs = PlotRouteTo(0x0003F5A1, result);
+					log += std::format("planet 0003F5A1 itself: result {}, {} leg(s)\n", result, legs.size());
+					return log;
+				}, std::chrono::seconds(20)).value_or("game thread unresponsive");
+				std::istringstream lines(text);
+				for (std::string line; std::getline(lines, line);) {
+					Report("plotsite: " + line);
+				}
+			}).detach();
+		} else if (a_config.scenario == "fasttravel") {
+			// UNATTENDED ONLY (it moves the player; the saves are restored afterwards): fast travel to the first explored landing site of the planet in orbit
+			const auto option = [&](const char* a_key) { const auto it = a_config.options.find(a_key); return it == a_config.options.end() ? std::uint8_t{ 0 } : static_cast<std::uint8_t>(std::stoi(it->second)); };
+			const std::uint8_t f3 = option("f3"), f4 = option("f4"), f5 = option("f5");
+			Report(std::format("fasttravel: reading the landing sites; flags {} {} {}", f3, f4, f5));
+			std::thread([f3, f4, f5] {
+				const auto markers = OnGameThread<std::vector<PlanetMarker>>([] { return ReadMarkersDirect(); }, std::chrono::seconds(10)).value_or(std::vector<PlanetMarker>{});
+				const PlanetMarker* target = nullptr;
+				for (const auto& m : markers) {
+					Report(std::format("fasttravel: site '{}'{} id {:08X}", m.name, m.suffix, m.formId));
+					if (!target && !m.suffix.empty()) {
+						target = &m;
+					}
+				}
+				if (!target) {
+					Report("fasttravel: no explored site");
+					return;
+				}
+				Report(std::format("fasttravel: travelling to '{}' (id {:08X})", target->name, target->formId));
+				const auto ok = OnGameThread<bool>([id = target->formId, f3, f4, f5] { return CallPlayerFastTravel(id, f3, f4, f5); }, std::chrono::seconds(10)).value_or(false);
+				Report(std::format("fasttravel: call {}", ok ? "returned" : "FAULTED"));
+				for (int i = 1; i <= 12; ++i) {
+					std::this_thread::sleep_for(std::chrono::seconds(4));
+					const auto where = OnGameThread<std::string>([] {
+						const auto player = RE::PlayerCharacter::GetSingleton();
+						const auto cell = player ? player->parentCell : nullptr;
+						return std::format("{} | cell '{}' | in space {}", DescribePlayerPosition(), cell && cell->GetFormEditorID() ? cell->GetFormEditorID() : "?", player ? player->IsInSpace(true) : false);
+					}, std::chrono::seconds(3)).value_or("game thread busy (loading?)");
+					Report(std::format("fasttravel: +{} s: {}", i * 4, where));
+				}
+			}).detach();
+		} else if (a_config.scenario == "tracetest") {
+			// self-test of the execute tracer: the marker builder, the menu refresh, the planet table walk and the body lookup must all run while the map opens
+			Report("tracetest: arming, then opening the map");
+			std::thread([] {
+				std::thread([] {
+					std::this_thread::sleep_for(std::chrono::seconds(2));
+					SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kShow); });
+					std::this_thread::sleep_for(std::chrono::seconds(8));
+					SFSE::GetTaskInterface()->AddTask([] { RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(kStarMapMenu), RE::UI_MESSAGE_TYPE::kHide); });
+				}).detach();
+				const std::uintptr_t addresses[4] = { REL::Offset(0x167B240).address(), REL::Offset(0x1688B60).address(), REL::Offset(0x16958A0).address(), REL::Offset(0x16B9B10).address() };
+				const auto           report = TraceExecutes(addresses, 4, 14000);
+				std::istringstream   lines(report);
+				for (std::string line; std::getline(lines, line);) {
+					Report("tracetest: " + line);
 				}
 			}).detach();
 		} else if (a_config.scenario == "listen") {
