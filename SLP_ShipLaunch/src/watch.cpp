@@ -374,3 +374,45 @@ std::string TraceExecutes(const std::uintptr_t* a_addresses, int a_count, int a_
 	}
 	return out;
 }
+
+// ---- a call that survives a fault (RE tool): the faulting instruction and the address it touched are reported ----
+namespace
+{
+	struct FaultNote
+	{
+		std::uintptr_t rip{ 0 };
+		std::uintptr_t address{ 0 };
+		std::uint32_t  code{ 0 };
+	};
+
+	int NoteFault(EXCEPTION_POINTERS* a_info, FaultNote* a_note)
+	{
+		a_note->rip = a_info->ContextRecord->Rip;
+		a_note->code = a_info->ExceptionRecord->ExceptionCode;
+		a_note->address = a_info->ExceptionRecord->NumberParameters > 1 ? a_info->ExceptionRecord->ExceptionInformation[1] : 0;
+		return EXCEPTION_EXECUTE_HANDLER;
+	}
+
+	bool GuardedCall(void (*a_function)(void*), void* a_argument, FaultNote* a_note)
+	{
+		__try {
+			a_function(a_argument);
+			return true;
+		} __except (NoteFault(GetExceptionInformation(), a_note)) {
+			return false;
+		}
+	}
+}
+
+// Calls a_function(a_argument); false if it faulted (then a_rip is the module offset of the faulting instruction, a_code the exception code, a_address the address touched).
+bool CallSurvivingFault(void (*a_function)(void*), void* a_argument, std::uintptr_t* a_rip, std::uint32_t* a_code, std::uintptr_t* a_address)
+{
+	FaultNote  note;
+	const bool ok = GuardedCall(a_function, a_argument, &note);
+	if (!ok) {
+		*a_rip = note.rip - reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+		*a_code = note.code;
+		*a_address = note.address;
+	}
+	return ok;
+}

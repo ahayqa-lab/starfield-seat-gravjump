@@ -36,6 +36,7 @@
 std::string WatchWrites(std::uintptr_t a_address, int a_milliseconds);  // watch.cpp (hardware write watchpoint)
 std::string WatchWritesMulti(const std::uintptr_t* a_addresses, int a_count, int a_milliseconds);  // watch.cpp (up to four 8-byte slots, with the writers' callers)
 std::string TraceExecutes(const std::uintptr_t* a_addresses, int a_count, int a_milliseconds);  // watch.cpp (execute breakpoints on up to four function entries)
+bool CallSurvivingFault(void (*a_function)(void*), void* a_argument, std::uintptr_t* a_rip, std::uint32_t* a_code, std::uintptr_t* a_address);  // watch.cpp (a call that survives a fault and says where)
 
 namespace
 {
@@ -1570,6 +1571,158 @@ namespace
 			REX::INFO("Quest {:08X} \"{}\"{} flags {:04X} type {} priority {}:{}", quest, DestinationName(quest), quest == active ? " (ACTIVE)" : "", flags, type, priority, where);
 		}
 		REX::INFO("Quest survey ends: {} quest(s) with star map targets, {} place(s)", quests, places);
+	}
+
+	// --- Where a quest points: the star map targets of ANY started quest ---
+	// The PLAYER (the global at RVA 5F43230 is the player singleton) holds a hash map at +0x910 / +0x918 (0x18-byte slots, a slot is free when the int at +0x10 is
+	// -1): one entry per started quest objective that has targets: key = the objective (its quest at +0x58, its flags at +0x114: bit 11 = the TRACKED quest's
+	// objective), value = a list of lists of targets. The game turns the tracked quest's targets into star map targets with 156D420, which calls 1546330(player,
+	// target) for each target; that puts the target's STAR into three global containers (std::map / std::set trees: head pointers at RVA 5F2FA48, 5F2FA28 and
+	// 5F2FA38, element counts at 5F2FA50, 5F2FA30 and 5F2FA40). The outer map is keyed by the star, its value is the set of places in that star (planet ids, set
+	// element u32 at +0x1C).
+	// To get any quest's targets: its objective entries are walked here, and 1546330 is run for each target with the three containers swapped for empty ones (put
+	// back at once). Game thread only.
+	struct QuestTarget
+	{
+		std::uint32_t system{ 0 };
+		std::uint32_t place{ 0 };  // a planet / moon of that system, 0 when the target is the star itself
+	};
+
+	std::uintptr_t g_walkFaultRip = 0;      // where the last faulting call stopped (module offset), and what it touched
+	std::uintptr_t g_walkFaultAddress = 0;
+	std::uint32_t  g_walkFaultCode = 0;
+
+	struct AddTargetArgs
+	{
+		std::uintptr_t player;
+		std::uintptr_t target;
+	};
+
+	void AddQuestTarget(void* a_args)
+	{
+		const auto args = static_cast<AddTargetArgs*>(a_args);
+		reinterpret_cast<void* (*)(std::uintptr_t, std::uintptr_t)>(REL::Offset(0x1546330).address())(args->player, args->target);
+	}
+
+	// The target pointers of a quest's entries in the player's map; a_tracked is set when one of its objectives is the tracked one.
+	std::vector<std::uintptr_t> CollectQuestTargets(std::uintptr_t a_quest, bool* a_tracked)
+	{
+		std::vector<std::uintptr_t> targets;
+		const auto                  player = reinterpret_cast<std::uintptr_t>(RE::PlayerCharacter::GetSingleton());
+		std::uint64_t               entries = 0, count = 0;
+		if (!player || !SafeRead(player + 0x910, entries) || !SafeRead(player + 0x918, count) || !entries || count > 4096) {
+			return targets;
+		}
+		for (std::uint64_t i = 0; i < count; ++i) {
+			const auto    entry = static_cast<std::uintptr_t>(entries + i * 0x18);
+			std::int32_t  tag = 0;
+			std::uint64_t key = 0, value = 0, owner = 0;
+			if (!SafeRead(entry + 0x10, tag) || tag == -1 || !SafeRead(entry, key) || !key || !SafeRead(entry + 8, value) || !value ||
+				!SafeRead(static_cast<std::uintptr_t>(key) + 0x58, owner) || owner != a_quest) {
+				continue;
+			}
+			std::uint32_t flags = 0;
+			if (a_tracked && SafeRead(static_cast<std::uintptr_t>(key) + 0x114, flags) && (flags >> 11 & 1)) {
+				*a_tracked = true;
+			}
+			std::uint32_t outer = 0;
+			std::uint64_t outerData = 0;
+			if (!SafeRead(static_cast<std::uintptr_t>(value), outer) || !SafeRead(static_cast<std::uintptr_t>(value) + 8, outerData) || outer > 64) {
+				continue;
+			}
+			for (std::uint32_t a = 0; a < outer; ++a) {
+				std::uint64_t inner = 0, innerData = 0;
+				std::uint32_t innerCount = 0;
+				if (!SafeRead(static_cast<std::uintptr_t>(outerData) + 8ull * a, inner) || !SafeRead(static_cast<std::uintptr_t>(inner), innerCount) ||
+					!SafeRead(static_cast<std::uintptr_t>(inner) + 8, innerData) || innerCount > 64) {
+					continue;
+				}
+				for (std::uint32_t b = 0; b < innerCount; ++b) {
+					std::uint64_t target = 0;
+					if (SafeRead(static_cast<std::uintptr_t>(innerData) + 8ull * b, target) && target) {
+						targets.push_back(static_cast<std::uintptr_t>(target));
+					}
+				}
+			}
+		}
+		return targets;
+	}
+
+	std::vector<QuestTarget> GetQuestTargets(std::uint32_t a_questId, bool* a_tracked = nullptr)
+	{
+		std::vector<QuestTarget> out;
+		const auto               form = RE::TESForm::LookupByID(a_questId);
+		if (!form || form->GetFormType() != RE::FormType::kQUST) {
+			return out;
+		}
+		const auto targets = CollectQuestTargets(reinterpret_cast<std::uintptr_t>(form), a_tracked);
+		if (targets.empty()) {
+			return out;
+		}
+		struct Slot
+		{
+			std::size_t head, size;
+		};
+		static const Slot         slots[3] = { { 0x5F2FA48, 0x5F2FA50 }, { 0x5F2FA28, 0x5F2FA30 }, { 0x5F2FA38, 0x5F2FA40 } };
+		alignas(16) static std::uint8_t spare[3][0x40];  // the empty containers: a head node each (never freed, never handed to the game's allocator)
+		const auto                  base = REL::Offset(0).address();
+		std::uintptr_t              savedHead[3]{};
+		std::uint64_t               savedSize[3]{};
+		for (int i = 0; i < 3; ++i) {
+			if (!SafeRead(base + slots[i].head, savedHead[i]) || !savedHead[i] || !SafeRead(base + slots[i].size, savedSize[i])) {
+				return out;  // the containers are not where they should be: touch nothing
+			}
+		}
+		for (int i = 0; i < 3; ++i) {
+			std::memset(spare[i], 0, sizeof(spare[i]));
+			const auto head = reinterpret_cast<std::uintptr_t>(spare[i]);
+			*reinterpret_cast<std::uintptr_t*>(head) = head;
+			*reinterpret_cast<std::uintptr_t*>(head + 8) = head;
+			*reinterpret_cast<std::uintptr_t*>(head + 0x10) = head;
+			*reinterpret_cast<std::uint16_t*>(head + 0x18) = 0x101;
+			*reinterpret_cast<std::uintptr_t*>(base + slots[i].head) = head;
+			*reinterpret_cast<std::uint64_t*>(base + slots[i].size) = 0;
+		}
+		bool       ok = true;
+		const auto player = reinterpret_cast<std::uintptr_t>(RE::PlayerCharacter::GetSingleton());
+		for (const auto target : targets) {
+			AddTargetArgs args{ player, target };
+			if (!CallSurvivingFault(&AddQuestTarget, &args, &g_walkFaultRip, &g_walkFaultCode, &g_walkFaultAddress)) {
+				ok = false;
+				break;
+			}
+		}
+		const auto outer = reinterpret_cast<std::uintptr_t>(spare[0]);
+		std::uintptr_t node = 0;
+		SafeRead(outer + TreeNode::kLeft, node);
+		for (int guard = 0; guard < 64 && !NodeIsNil(node); ++guard, node = NextNode(node)) {
+			std::uint32_t  system = 0;
+			std::uintptr_t setHead = 0;
+			if (!SafeRead(node + 0x20, system) || !SafeRead(node + 0x28, setHead) || !setHead) {
+				continue;
+			}
+			std::uintptr_t place = 0;
+			SafeRead(setHead + TreeNode::kLeft, place);
+			bool any = false;
+			for (int g2 = 0; g2 < 64 && !NodeIsNil(place); ++g2, place = NextNode(place)) {
+				std::uint32_t id = 0;
+				if (SafeRead(place + 0x1C, id)) {
+					out.push_back({ system, id });
+					any = true;
+				}
+			}
+			if (!any) {
+				out.push_back({ system, 0 });
+			}
+		}
+		for (int i = 0; i < 3; ++i) {  // put the tracked quest's containers back
+			*reinterpret_cast<std::uintptr_t*>(base + slots[i].head) = savedHead[i];
+			*reinterpret_cast<std::uint64_t*>(base + slots[i].size) = savedSize[i];
+		}
+		if (!ok) {
+			REX::WARN("Quest targets: the game's target resolver faulted for quest {:08X}: code {:08X} at module +{:X}, address {:X}", a_questId, g_walkFaultCode, g_walkFaultRip, g_walkFaultAddress);
+		}
+		return out;
 	}
 
 	// --- Landing sites of the planet in orbit (read-only survey, to the log) ---
@@ -4279,6 +4432,81 @@ namespace
 				std::this_thread::sleep_for(std::chrono::seconds(4));
 				const auto open = OnGameThread<bool>([] { return GetStarMap() != nullptr; }, std::chrono::seconds(5)).value_or(false);
 				Report(std::format("openmap: after closing, the star map is {}", open ? "STILL OPEN" : "closed"));
+			}).detach();
+		} else if (a_config.scenario == "playermap") {
+			// RE: 156D420 walks a hash map at +0x910/+0x918 of the object in the global at RVA 5F43230 (is that the player?): entries of 0x18 bytes, an objective each.
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				OnGameThread<bool>([] {
+					const auto     base = REL::Offset(0).address();
+					std::uintptr_t global = 0;
+					SafeRead(base + 0x5F43230, global);
+					const auto player = reinterpret_cast<std::uintptr_t>(RE::PlayerCharacter::GetSingleton());
+					REX::INFO("Player map: global 5F43230 = {:X}, the player singleton = {:X} ({})", global, player, global == player ? "same" : "DIFFERENT");
+					std::uint64_t entries = 0, count = 0;
+					SafeRead(global + 0x910, entries);
+					SafeRead(global + 0x918, count);
+					REX::INFO("Player map: entries {:X}, {} slot(s)", entries, count);
+					const auto quests = ReadQuestsDirect();
+					int        shown = 0;
+					for (std::uint64_t i = 0; i < count && i < 4096; ++i) {
+						const auto    entry = static_cast<std::uintptr_t>(entries + i * 0x18);
+						std::int32_t  tag = 0;
+						std::uint64_t key = 0, value = 0;
+						if (!SafeRead(entry + 0x10, tag) || tag == -1 || !SafeRead(entry, key) || !SafeRead(entry + 8, value)) {
+							continue;
+						}
+						std::uint32_t flags = 0, lists = 0;
+						SafeRead(static_cast<std::uintptr_t>(key) + 0x114, flags);
+						SafeRead(static_cast<std::uintptr_t>(value), lists);
+						std::string owners;
+						for (const auto& q : quests) {
+							const auto form = reinterpret_cast<std::uintptr_t>(RE::TESForm::LookupByID(q.formId));
+							for (std::size_t off = 0; form && off < 0x200; off += 8) {
+								std::uint64_t v = 0;
+								if (SafeRead(static_cast<std::uintptr_t>(key) + off, v) && v == form) {
+									owners += std::format(" quest {:08X} '{}' at +{:X};", q.formId, q.name, off);
+								}
+							}
+						}
+						REX::INFO("Player map: slot {} objective {:X} flags {:08X} (bit 11 = {}), {} target list(s);{}", i, key, flags, (flags >> 11) & 1, lists, owners);
+						if (shown++ < 2) {
+							DumpAround(static_cast<std::uintptr_t>(key), 0, 0x180, "objective");
+						}
+					}
+					return true;
+				});
+			}).detach();
+		} else if (a_config.scenario == "questtargets") {
+			// Where does each started quest point? Runs the game's target walk for every quest (the tracked quest's containers are swapped out for each call).
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				const auto lines = OnGameThread<std::vector<std::string>>([] {
+					std::vector<std::string> result;
+					const auto               quests = ReadQuestsDirect();
+					const auto               state = [] { return std::format("active quest id {:08X}, tracked target: {}", [] { std::uint32_t v = 0; SafeRead(REL::Offset(0).address() + kActiveQuestId, v); return v; }(),
+						GetActiveQuestDestination() ? DestinationName(GetActiveQuestDestination()) : std::string{ "none" }); };
+					result.push_back("before: " + state());
+					const auto began = Clock::now();
+					for (const auto& q : quests) {
+						if (!q.formId) {
+							continue;
+						}
+						bool        tracked = false;
+						const auto  targets = GetQuestTargets(q.formId, &tracked);
+						std::string text;
+						for (const auto& t : targets) {
+							text += std::format(" [{} / {}]", DestinationName(t.system), t.place ? DestinationName(t.place) : std::string{ "-" });
+						}
+						result.push_back(std::format("{:08X} '{}' flags {}{}{}{}{}{}{}: {} target(s){}", q.formId, q.name, q.flags[0], q.flags[1], q.flags[2], q.flags[3], q.flags[4], q.flags[5], tracked ? " TRACKED" : "", targets.size(), text));
+					}
+					result.push_back(std::format("all quests took {} us", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count()));
+					result.push_back("after: " + state());
+					return result;
+				}, std::chrono::seconds(20)).value_or(std::vector<std::string>{ "game thread unresponsive" });
+				for (const auto& line : lines) {
+					Report("questtargets: " + line);
+				}
 			}).detach();
 		} else if (a_config.scenario == "questread") {
 			// The quest journal's data read directly (no scan, no menu): how fast, how many quests, a check of the quest form ids.
