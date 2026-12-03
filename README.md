@@ -36,4 +36,8 @@ Needs [XMake](https://xmake.io) and MSVC (C++23). Output: `build\windows\x64\rel
 The idea of drawing into the ship HUD with the game's own scripting objects was studied from the RouteMemory mod. Built on CommonLibSF.
 
 ## Licence
-GPL-3.0 with the modding exception (see `LICENSE`, `EXCEPTIONS`), inherited from the CommonLibSF plugin template. Not affiliated with Bethesda.
+Copyright (C) 2026 AhayOziel
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 (see `LICENSE`), with the modding exception in `EXCEPTIONS`, inherited from the CommonLibSF plugin template. It is distributed WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Not affiliated with Bethesda.
